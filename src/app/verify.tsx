@@ -106,15 +106,24 @@ export default function VerifyScreen() {
   }, [result, verifiedUri, isTampered, runOfflineVerify])
 
   async function handlePasteAndVerify() {
+    // Claim monotonic op sequence & clear stale result BEFORE awaiting clipboard so slow reads cannot overwrite newer selections (ts R3 #1).
+    const pasteSeq = verifySeqRef.current + 1
+    verifySeqRef.current = pasteSeq
+    setResult(null)
+    setVerifiedUri(null)
+    setOriginalUri(null)
+    setIsTampered(false)
     setClipboardError(null)
     try {
       const text = await Clipboard.getStringAsync()
+      if (verifySeqRef.current !== pasteSeq) return
       if (!text.trim()) {
         setClipboardError('Clipboard is empty.')
         return
       }
       await runOfflineVerify(text.trim(), true)
     } catch {
+      if (verifySeqRef.current !== pasteSeq) return
       setClipboardError('Unable to read clipboard on this device.')
     }
   }

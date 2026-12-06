@@ -60,6 +60,7 @@ export default function RateLockScreen() {
   const [signedState, setSignedState] = useState<{ key: string; record: SignedEnvelopeRecord } | null>(null)
   const [signDiagnostic, setSignDiagnostic] = useState<DiagnosticRecord | null>(null)
   const [copiedBanner, setCopiedBanner] = useState<string | null>(null)
+  const [refreshNonce, setRefreshNonce] = useState<number>(0)
 
   const activeAsset = useMemo(
     () => ASSET_CHOICES.find((a) => a.mint === selectedMint) ?? ASSET_CHOICES[0],
@@ -82,8 +83,8 @@ export default function RateLockScreen() {
   const loading = quoteQuery.isFetching
   const diagnostic = signDiagnostic ?? quoteQuery.data?.diagnostic ?? null
 
-  // Include signer pubkey & quote version in formKey so Refresh or wallet switch invalidates stale MWA signs (ts M3).
-  const formKey = `${selectedMint}|${selectedFiat}|${fiatAmount.trim()}|${expiryMinutes}|${refundRule}|${note.trim()}|${cluster.id}|${account?.address ?? ''}|${quoteQuery.dataUpdatedAt}`
+  // Include signer pubkey, quote version & refreshNonce so Refresh or wallet switch immediately invalidates in-flight MWA signs (ts M3 + R3 #5).
+  const formKey = `${selectedMint}|${selectedFiat}|${fiatAmount.trim()}|${expiryMinutes}|${refundRule}|${note.trim()}|${cluster.id}|${account?.address ?? ''}|${quoteQuery.dataUpdatedAt}|${refreshNonce}`
   const latestFormKeyRef = useRef(formKey)
   useEffect(() => {
     latestFormKeyRef.current = formKey
@@ -208,6 +209,7 @@ export default function RateLockScreen() {
                 className="flex-row items-center gap-1 rounded-lg bg-neutral-100 px-2.5 py-1 dark:bg-neutral-800"
                 disabled={loading}
                 onPress={() => {
+                  setRefreshNonce((prev) => prev + 1)
                   setSignedState(null)
                   setSignError(null)
                   void quoteQuery.refetch()

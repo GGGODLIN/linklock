@@ -69,8 +69,8 @@ const COINGECKO_ID_BY_MINT: Record<string, string> = {
 }
 
 interface TokenUpstreamPrice {
-  usd: string
-  byFiat: Record<SupportedFiat, string>
+  usd: string | null
+  byFiat: Partial<Record<SupportedFiat, string>>
   timestamp: string | null
   volume24hUsd: string | null
 }
@@ -324,7 +324,7 @@ function expandScientific(raw: string): string {
   return `${digits.slice(0, decimalPos)}.${digits.slice(decimalPos)}`.replace(/0+$/, '').replace(/\.$/, '')
 }
 
-function multiplyDecimalStrings(a: string, b: string): string {
+export function multiplyDecimalStrings(a: string, b: string): string {
   const parse = (s: string): { n: bigint; scale: number } => {
     const clean = expandScientific(s.trim())
     const [whole, frac = ''] = clean.split('.')
@@ -340,7 +340,8 @@ function multiplyDecimalStrings(a: string, b: string): string {
   if (scale === 0) return prod.toString()
   const raw = prod.toString().padStart(scale + 1, '0')
   const whole = raw.slice(0, raw.length - scale)
-  const frac = raw.slice(raw.length - scale, raw.length - scale + 10).replace(/0+$/, '')
+  // Preserve 12 fractional digits to align with mobile BigInt SCALE_DIGITS=12 (tv §2.6).
+  const frac = raw.slice(raw.length - scale, raw.length - scale + 12).replace(/0+$/, '')
   return frac ? `${whole}.${frac}` : whole
 }
 
@@ -463,19 +464,26 @@ async function fetchFxSnapshot(): Promise<FxSnapshot> {
           for (const [mintKey, cgId] of Object.entries(COINGECKO_ID_BY_MINT)) {
             const entry = body[cgId]
             if (!entry) continue
-            const pUsd = toDecimalString(entry.usd)
-            const pTwd = toDecimalString(entry.twd)
-            const pEur = toDecimalString(entry.eur)
-            const pJpy = toDecimalString(entry.jpy)
-            const pSgd = toDecimalString(entry.sgd)
-            if (pUsd && pTwd && pEur && pJpy && pSgd) {
+            const byFiat: Partial<Record<SupportedFiat, string>> = {}
+            const fiatPairs: Array<[SupportedFiat, string]> = [
+              ['USD', 'usd'],
+              ['TWD', 'twd'],
+              ['EUR', 'eur'],
+              ['JPY', 'jpy'],
+              ['SGD', 'sgd'],
+            ]
+            for (const [fiatCode, field] of fiatPairs) {
+              const val = toDecimalString(entry[field])
+              if (val) byFiat[fiatCode] = val
+            }
+            if (Object.keys(byFiat).length > 0) {
               const tsValid =
                 typeof entry.last_updated_at === 'number' &&
                 Number.isFinite(entry.last_updated_at) &&
                 entry.last_updated_at > 0
               tokensByMint[mintKey] = {
-                usd: pUsd,
-                byFiat: { USD: pUsd, TWD: pTwd, EUR: pEur, JPY: pJpy, SGD: pSgd },
+                usd: byFiat.USD ?? null,
+                byFiat,
                 timestamp: tsValid ? new Date((entry.last_updated_at as number) * 1000).toISOString() : null,
                 volume24hUsd: toDecimalString(entry.usd_24h_vol),
               }
@@ -736,6 +744,7 @@ export async function getMarketQuote(
             : 'CoinGecko public endpoint rate-limited; showing labeled reference snapshot (live Rate-Lock disabled).'
           : poolMissingWarning
 
+        const isFallback = fx.source === 'fallback_snapshot'
         const result: ProxyQuoteV1 = {
           schemaVersion: '1.0',
           network: 'mainnet-beta',
@@ -748,10 +757,10 @@ export async function getMarketQuote(
           priceUsd: fx.solUsd,
           priceFiat: fx.solByFiat[fiat],
           fxRatePerUsd: fx.ratesPerUsd[fiat],
-          // Never fabricate fallback pool reserve when live pool lookup failed (ts #7).
-          topPool: token.topPool,
-          totalReserveUsd: token.totalReserveUsd,
-          volume24hUsd: fx.solVolume24hUsd ?? token.volume24hUsd,
+          // Fallback snapshots must never carry pool reserves; live SOL uses only real pool data (ts #7 + R3 #3).
+          topPool: isFallback ? null : token.topPool,
+          totalReserveUsd: isFallback ? null : token.totalReserveUsd,
+          volume24hUsd: isFallback ? null : (fx.solVolume24hUsd ?? token.volume24hUsd),
           priceSourceTimestamp: fx.timestamp,
           priceTimestampSource: fx.timestampSource,
           dataSource: fx.source,
@@ -799,33 +808,38 @@ export async function getMarketQuote(
         return notFoundResult
       }
 
-      if (token.found && token.priceUsd) {
-        const fxRate = fx.ratesPerUsd[fiat]
+      const cgTokenPrice = fx.tokensByMint[mint] ?? null
+      const cgFiatDirect = cgTokenPrice?.byFiat[fiat] ?? null
+      const resolvedPriceUsd = cgTokenPrice?.usd ?? token.priceUsd
+      const fxRate = fx.ratesPerUsd[fiat]
+      const resolvedPriceFiat =
+        cgFiatDirect ?? (resolvedPriceUsd ? multiplyDecimalStrings(resolvedPriceUsd, fxRate) : null)
+
+      if ((token.found || cgTokenPrice !== null) && resolvedPriceFiat !== null) {
         // Use the token's own upstream CoinGecko price & last_updated_at when available (SOL/USDC/JUP/BONK);
-        // never borrow SOL's last_updated_at for another token (ts #3).
-        const cgTokenPrice = fx.tokensByMint[mint] ?? null
+        // never borrow SOL's last_updated_at for another token (ts #3 + R3 #2).
         const tokenTs = cgTokenPrice?.timestamp ?? null
-        const tokenHasUpstreamTs = tokenTs !== null
-        const effectivePriceUsd = cgTokenPrice?.usd ?? token.priceUsd
-        const effectivePriceFiat = cgTokenPrice?.byFiat[fiat] ?? multiplyDecimalStrings(token.priceUsd, fxRate)
+        const hasRequestedFiatFromCg = cgFiatDirect !== null || (fiat === 'USD' && cgTokenPrice?.usd !== null)
+        const tokenHasUpstreamTs = tokenTs !== null && hasRequestedFiatFromCg
+        const fbMeta = FALLBACK_TOKENS[mint]
         const result: ProxyQuoteV1 = {
           schemaVersion: '1.0',
           network: 'mainnet-beta',
           mint,
           fiat,
           tokenFound: true,
-          symbol: token.symbol,
-          name: token.name,
-          decimals: token.decimals,
-          priceUsd: effectivePriceUsd,
-          priceFiat: effectivePriceFiat,
+          symbol: token.symbol ?? fbMeta?.symbol ?? null,
+          name: token.name ?? fbMeta?.name ?? null,
+          decimals: token.decimals ?? fbMeta?.decimals ?? null,
+          priceUsd: resolvedPriceUsd,
+          priceFiat: resolvedPriceFiat,
           fxRatePerUsd: fxRate,
           topPool: token.topPool,
           totalReserveUsd: token.totalReserveUsd,
           volume24hUsd: cgTokenPrice?.volume24hUsd ?? token.volume24hUsd,
-          priceSourceTimestamp: tokenTs,
+          priceSourceTimestamp: tokenHasUpstreamTs ? tokenTs : null,
           priceTimestampSource: tokenHasUpstreamTs ? 'coingecko_upstream' : 'unavailable',
-          dataSource: cgTokenPrice ? fx.source : token.source,
+          dataSource: hasRequestedFiatFromCg ? fx.source : token.source,
           isLive: tokenHasUpstreamTs,
           staleWarning: tokenHasUpstreamTs
             ? null

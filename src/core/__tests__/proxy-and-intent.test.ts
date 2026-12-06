@@ -1,5 +1,11 @@
 import { describe, expect, it } from 'vitest'
-import { checkRateLimit, isValidFiatParam, isValidMintParam, parseQuoteQueryParams } from '../../../proxy/lib/coingecko'
+import {
+  checkRateLimit,
+  isValidFiatParam,
+  isValidMintParam,
+  multiplyDecimalStrings,
+  parseQuoteQueryParams,
+} from '../../../proxy/lib/coingecko'
 import { validateProxyQuoteResponse } from '../../features/linklock/proxy-client'
 import {
   assessPoolDepth,
@@ -127,6 +133,9 @@ describe('Mobile proxy client strict response validation (ts #8)', () => {
     expect(
       validateProxyQuoteResponse({ ...validQuote, tokenFound: false, priceFiat: null, isLive: true }, 'SOL', 'TWD').ok,
     ).toBe(false)
+    expect(validateProxyQuoteResponse({ ...validQuote, priceFiat: '0', isLive: true }, 'SOL', 'TWD').ok).toBe(false)
+    // Preserve 12 fractional digits on low-price long-tail tokens (tv §2.6): 0.00000000001 * 1 !== 0
+    expect(multiplyDecimalStrings('0.00000000001', '1')).toBe('0.00000000001')
   })
 })
 

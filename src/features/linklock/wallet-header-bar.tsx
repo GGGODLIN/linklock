@@ -68,7 +68,7 @@ export function WalletHeaderBar({ subtitle }: { subtitle: string }) {
         address: targetAddr,
         skr: skrRes.ok && typeof skrRes.value === 'string' && skrRes.value.length > 0 ? skrRes.value : null,
         hasSgt: sgtRes.ok ? Boolean(sgtRes.value) : false,
-        rpcError: !sgtRes.ok,
+        rpcError: !sgtRes.ok || !skrRes.ok,
       })
     } finally {
       setCheckingSeeker(false)

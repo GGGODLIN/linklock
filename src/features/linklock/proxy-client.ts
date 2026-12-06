@@ -1,4 +1,4 @@
-import { isNonNegativeDecimal } from '@/core'
+import { isNonNegativeDecimal, isPositiveDecimal } from '@/core'
 import type { DiagnosticRecord, ProxyQuoteV1, SupportedFiat } from '@/core'
 
 const DEFAULT_PROXY_URL = 'http://127.0.0.1:8787'
@@ -121,10 +121,17 @@ export function validateProxyQuoteResponse(
   if (rec.isLive && rec.dataSource === 'fallback_snapshot') {
     return { ok: false, error: 'Invalid proxy quote: fallback_snapshot cannot claim isLive=true.' }
   }
-  if (rec.isLive && (!rec.tokenFound || rec.priceFiat === null || rec.priceSourceTimestamp === null)) {
+  if (
+    rec.isLive &&
+    (!rec.tokenFound ||
+      typeof rec.priceFiat !== 'string' ||
+      !isPositiveDecimal(rec.priceFiat) ||
+      rec.priceSourceTimestamp === null)
+  ) {
     return {
       ok: false,
-      error: 'Invalid proxy quote: isLive=true requires tokenFound, priceFiat, and priceSourceTimestamp.',
+      error:
+        'Invalid proxy quote: isLive=true requires tokenFound, strictly positive priceFiat, and priceSourceTimestamp.',
     }
   }
 
