@@ -1,10 +1,12 @@
-import { describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   checkRateLimit,
+  getMarketQuote,
   isValidFiatParam,
   isValidMintParam,
   multiplyDecimalStrings,
   parseQuoteQueryParams,
+  resetProxyCachesForTesting,
 } from '../../../proxy/lib/coingecko'
 import { validateProxyQuoteResponse } from '../../features/linklock/proxy-client'
 import {
@@ -342,5 +344,112 @@ describe('Android native intent path normalization', () => {
 
   it('leaves normal app routes untouched', () => {
     expect(normalizeIncomingLinkLockPath('/ratelock')).toEqual({ target: null, uri: null })
+  })
+})
+
+describe('Proxy getMarketQuote upstream isolation & fallback regression tests (ts R4)', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals()
+    resetProxyCachesForTesting()
+  })
+
+  it('preserves live USDC/TWD price and timestamp even when SOL omits SGD and GeckoTerminal price_usd is null', async () => {
+    resetProxyCachesForTesting()
+    const usdcTs = 1_796_530_000
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string | URL) => {
+        const url = String(input)
+        if (url.includes('/simple/price')) {
+          return new Response(
+            JSON.stringify({
+              solana: { usd: 60, twd: 1940, eur: 55, jpy: 9000, last_updated_at: usdcTs },
+              'usd-coin': { usd: 1, twd: 31.35, last_updated_at: usdcTs },
+            }),
+            { status: 200 },
+          )
+        }
+        return new Response(
+          JSON.stringify({
+            data: { attributes: { symbol: 'USDC', name: 'USD Coin', decimals: 6, price_usd: null } },
+            included: [],
+          }),
+          { status: 200 },
+        )
+      }),
+    )
+
+    const res = await getMarketQuote('EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v', 'TWD')
+    expect(res.status).toBe(200)
+    expect('isLive' in res.body && res.body.isLive).toBe(true)
+    expect('priceFiat' in res.body && res.body.priceFiat).toBe('31.35')
+    expect('priceSourceTimestamp' in res.body && res.body.priceSourceTimestamp).toBe(
+      new Date(usdcTs * 1000).toISOString(),
+    )
+  })
+
+  it('labels on-chain USD-only long-tail mint as geckoterminal_coingecko (never coingecko_public)', async () => {
+    resetProxyCachesForTesting()
+    const longTailMint = 'So11111111111111111111111111111111111111112'
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string | URL) => {
+        const url = String(input)
+        if (url.includes('/simple/price')) {
+          return new Response(
+            JSON.stringify({
+              solana: { usd: 60, twd: 1940, eur: 55, jpy: 9000, sgd: 80, last_updated_at: 1_796_530_000 },
+            }),
+            { status: 200 },
+          )
+        }
+        return new Response(
+          JSON.stringify({
+            data: { attributes: { symbol: 'FOO', name: 'Foo', decimals: 6, price_usd: '0.94' } },
+            included: [],
+          }),
+          { status: 200 },
+        )
+      }),
+    )
+
+    const res = await getMarketQuote(longTailMint, 'USD')
+    expect(res.status).toBe(200)
+    expect('dataSource' in res.body && res.body.dataSource).toBe('geckoterminal_coingecko')
+    expect('isLive' in res.body && res.body.isLive).toBe(false)
+    expect('priceFiat' in res.body && res.body.priceFiat).toBe('0.94')
+  })
+
+  it('strips pool reserves from SOL fallback_snapshot even when on-chain pool lookup succeeds', async () => {
+    resetProxyCachesForTesting()
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string | URL) => {
+        const url = String(input)
+        if (url.includes('/simple/price')) {
+          return new Response('rate limited', { status: 503 })
+        }
+        return new Response(
+          JSON.stringify({
+            data: { attributes: { symbol: 'WSOL', total_reserve_in_usd: '750000', price_usd: '60' } },
+            included: [
+              {
+                type: 'pool',
+                id: 'pool-1',
+                attributes: { address: 'pool1', name: 'SOL/USDC', reserve_in_usd: '750000' },
+              },
+            ],
+          }),
+          { status: 200 },
+        )
+      }),
+    )
+
+    const res = await getMarketQuote('SOL', 'USD')
+    expect(res.status).toBe(200)
+    expect('dataSource' in res.body && res.body.dataSource).toBe('fallback_snapshot')
+    expect('isLive' in res.body && res.body.isLive).toBe(false)
+    expect('topPool' in res.body && res.body.topPool).toBeNull()
+    expect('totalReserveUsd' in res.body && res.body.totalReserveUsd).toBeNull()
   })
 })

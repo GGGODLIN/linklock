@@ -87,6 +87,13 @@ interface FxSnapshot {
   isLive: boolean
 }
 
+export function resetProxyCachesForTesting(): void {
+  quoteCache.clear()
+  inflightQuotes.clear()
+  fxCache = null
+  inflightFx = null
+}
+
 const FALLBACK_FX_RATES: Record<SupportedFiat, string> = {
   USD: '1',
   TWD: '32.4',
@@ -440,71 +447,83 @@ async function fetchFxSnapshot(): Promise<FxSnapshot> {
         const body = res.data as Record<string, Record<string, unknown>>
         const sol = body.solana
         const usdc = body['usd-coin']
+
+        // Parse every token's per-fiat prices & timestamps independently of SOL fiat completeness (ts R4 #1).
+        const tokensByMint: Record<string, TokenUpstreamPrice> = {}
+        const fiatPairs: Array<[SupportedFiat, string]> = [
+          ['USD', 'usd'],
+          ['TWD', 'twd'],
+          ['EUR', 'eur'],
+          ['JPY', 'jpy'],
+          ['SGD', 'sgd'],
+        ]
+        for (const [mintKey, cgId] of Object.entries(COINGECKO_ID_BY_MINT)) {
+          const entry = body[cgId]
+          if (!entry) continue
+          const byFiat: Partial<Record<SupportedFiat, string>> = {}
+          for (const [fiatCode, field] of fiatPairs) {
+            const val = toDecimalString(entry[field])
+            if (val) byFiat[fiatCode] = val
+          }
+          if (Object.keys(byFiat).length > 0) {
+            const tsValid =
+              typeof entry.last_updated_at === 'number' &&
+              Number.isFinite(entry.last_updated_at) &&
+              entry.last_updated_at > 0
+            tokensByMint[mintKey] = {
+              usd: byFiat.USD ?? null,
+              byFiat,
+              timestamp: tsValid ? new Date((entry.last_updated_at as number) * 1000).toISOString() : null,
+              volume24hUsd: toDecimalString(entry.usd_24h_vol),
+            }
+          }
+        }
+
         const solUsd = toDecimalString(sol?.usd)
         const solTwd = toDecimalString(sol?.twd)
         const solEur = toDecimalString(sol?.eur)
         const solJpy = toDecimalString(sol?.jpy)
         const solSgd = toDecimalString(sol?.sgd)
 
-        if (solUsd && solTwd && solEur && solJpy && solSgd) {
+        if (solUsd || Object.keys(tokensByMint).length > 0) {
           const usdcUsd = toDecimalString(usdc?.usd) ?? '1'
-          const deriveRate = (fiatKey: 'twd' | 'eur' | 'jpy' | 'sgd', solFiat: string): string => {
+          const deriveRate = (fiatKey: 'twd' | 'eur' | 'jpy' | 'sgd', solFiat: string | null): string => {
             const usdcFiat = toDecimalString(usdc?.[fiatKey])
             if (usdcFiat && usdcUsd) {
               const fromUsdc = divideDecimalStrings(usdcFiat, usdcUsd, 6)
               if (fromUsdc) return fromUsdc
             }
-            return divideDecimalStrings(solFiat, solUsd, 6) ?? FALLBACK_FX_RATES[fiatKey.toUpperCase() as SupportedFiat]
+            if (solFiat && solUsd) {
+              const fromSol = divideDecimalStrings(solFiat, solUsd, 6)
+              if (fromSol) return fromSol
+            }
+            return FALLBACK_FX_RATES[fiatKey.toUpperCase() as SupportedFiat]
           }
 
+          const hasSolAllFiats = Boolean(solUsd && solTwd && solEur && solJpy && solSgd)
           const hasUpstreamTs =
-            typeof sol?.last_updated_at === 'number' && Number.isFinite(sol.last_updated_at) && sol.last_updated_at > 0
-
-          const tokensByMint: Record<string, TokenUpstreamPrice> = {}
-          for (const [mintKey, cgId] of Object.entries(COINGECKO_ID_BY_MINT)) {
-            const entry = body[cgId]
-            if (!entry) continue
-            const byFiat: Partial<Record<SupportedFiat, string>> = {}
-            const fiatPairs: Array<[SupportedFiat, string]> = [
-              ['USD', 'usd'],
-              ['TWD', 'twd'],
-              ['EUR', 'eur'],
-              ['JPY', 'jpy'],
-              ['SGD', 'sgd'],
-            ]
-            for (const [fiatCode, field] of fiatPairs) {
-              const val = toDecimalString(entry[field])
-              if (val) byFiat[fiatCode] = val
-            }
-            if (Object.keys(byFiat).length > 0) {
-              const tsValid =
-                typeof entry.last_updated_at === 'number' &&
-                Number.isFinite(entry.last_updated_at) &&
-                entry.last_updated_at > 0
-              tokensByMint[mintKey] = {
-                usd: byFiat.USD ?? null,
-                byFiat,
-                timestamp: tsValid ? new Date((entry.last_updated_at as number) * 1000).toISOString() : null,
-                volume24hUsd: toDecimalString(entry.usd_24h_vol),
-              }
-            }
+            hasSolAllFiats &&
+            typeof sol?.last_updated_at === 'number' &&
+            Number.isFinite(sol.last_updated_at) &&
+            sol.last_updated_at > 0
+          const effectiveSolUsd = solUsd ?? FALLBACK_TOKENS.SOL.priceUsd
+          const ratesPerUsd: Record<SupportedFiat, string> = {
+            USD: '1',
+            TWD: deriveRate('twd', solTwd),
+            EUR: deriveRate('eur', solEur),
+            JPY: deriveRate('jpy', solJpy),
+            SGD: deriveRate('sgd', solSgd),
           }
 
           const snapshot: FxSnapshot = {
-            ratesPerUsd: {
-              USD: '1',
-              TWD: deriveRate('twd', solTwd),
-              EUR: deriveRate('eur', solEur),
-              JPY: deriveRate('jpy', solJpy),
-              SGD: deriveRate('sgd', solSgd),
-            },
-            solUsd,
+            ratesPerUsd,
+            solUsd: effectiveSolUsd,
             solByFiat: {
-              USD: solUsd,
-              TWD: solTwd,
-              EUR: solEur,
-              JPY: solJpy,
-              SGD: solSgd,
+              USD: effectiveSolUsd,
+              TWD: solTwd ?? multiplyDecimalStrings(effectiveSolUsd, ratesPerUsd.TWD),
+              EUR: solEur ?? multiplyDecimalStrings(effectiveSolUsd, ratesPerUsd.EUR),
+              JPY: solJpy ?? multiplyDecimalStrings(effectiveSolUsd, ratesPerUsd.JPY),
+              SGD: solSgd ?? multiplyDecimalStrings(effectiveSolUsd, ratesPerUsd.SGD),
             },
             solVolume24hUsd: toDecimalString(sol?.usd_24h_vol),
             tokensByMint,
@@ -819,7 +838,7 @@ export async function getMarketQuote(
         // Use the token's own upstream CoinGecko price & last_updated_at when available (SOL/USDC/JUP/BONK);
         // never borrow SOL's last_updated_at for another token (ts #3 + R3 #2).
         const tokenTs = cgTokenPrice?.timestamp ?? null
-        const hasRequestedFiatFromCg = cgFiatDirect !== null || (fiat === 'USD' && cgTokenPrice?.usd !== null)
+        const hasRequestedFiatFromCg = cgFiatDirect !== null
         const tokenHasUpstreamTs = tokenTs !== null && hasRequestedFiatFromCg
         const fbMeta = FALLBACK_TOKENS[mint]
         const result: ProxyQuoteV1 = {
