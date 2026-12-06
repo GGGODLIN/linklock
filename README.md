@@ -79,7 +79,7 @@ npm run typecheck
 PORT=18787 node dev-server.ts
 ```
 
-Deploy `proxy/` independently to Vercel (`vercel --prod`), then set `EXPO_PUBLIC_LINKLOCK_PROXY_URL` to your deployed `https://<your-proxy>.vercel.app` URL.
+Deploy `proxy/` independently to Vercel (`vercel --prod`), then set `EXPO_PUBLIC_LINKLOCK_PROXY_URL` to your deployed URL (live production proxy: `https://linklock-proxy.vercel.app`).
 
 ### 2. Mobile App (Root)
 
@@ -87,16 +87,16 @@ Deploy `proxy/` independently to Vercel (`vercel --prod`), then set `EXPO_PUBLIC
 cp .env.example .env.local
 npm install
 npm run typecheck
-npm test                     # 19 deterministic pure-TS core + proxy + Ed25519 vector tests
+npm test                     # 33 deterministic pure-TS core + proxy + Ed25519 vector tests
 npm run lint:check
 ```
 
 Build a standalone signed Release APK (keep signing keystore outside the repo in `~/.config/linklock/signing.properties` or `LINKLOCK_SIGNING_PROPS`):
 
 ```bash
-EXPO_PUBLIC_LINKLOCK_PROXY_URL=https://<your-proxy>.vercel.app npx expo prebuild -p android --clean --no-install
+EXPO_PUBLIC_LINKLOCK_PROXY_URL=https://linklock-proxy.vercel.app npx expo prebuild -p android --clean --no-install
 cd android
-EXPO_PUBLIC_LINKLOCK_PROXY_URL=https://<your-proxy>.vercel.app ./gradlew assembleRelease
+EXPO_PUBLIC_LINKLOCK_PROXY_URL=https://linklock-proxy.vercel.app ./gradlew assembleRelease
 ```
 
 ---

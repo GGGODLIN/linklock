@@ -1,7 +1,7 @@
 import { isNonNegativeDecimal, isPositiveDecimal } from '@/core'
 import type { DiagnosticRecord, ProxyQuoteV1, SupportedFiat } from '@/core'
 
-const DEFAULT_PROXY_URL = 'http://127.0.0.1:8787'
+const DEFAULT_PROXY_URL = 'https://linklock-proxy.vercel.app'
 const REQUEST_TIMEOUT_MS = 5000
 
 const VALID_DATA_SOURCES = new Set([
