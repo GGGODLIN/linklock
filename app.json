@@ -1,26 +1,38 @@
 {
   "expo": {
+    "name": "LinkLock",
+    "slug": "linklock",
+    "version": "1.0.0",
+    "scheme": "linklock",
+    "orientation": "portrait",
+    "icon": "./assets/images/icon.png",
+    "userInterfaceStyle": "automatic",
     "android": {
       "adaptiveIcon": {
-        "backgroundColor": "#E6F4FE",
+        "backgroundColor": "#0B1220",
         "backgroundImage": "./assets/images/android-icon-background.png",
         "foregroundImage": "./assets/images/android-icon-foreground.png",
         "monochromeImage": "./assets/images/android-icon-monochrome.png"
       },
       "blockedPermissions": ["android.permission.SYSTEM_ALERT_WINDOW"],
-      "package": "com.anonymous.superteam_long_tail_seeker",
-      "predictiveBackGestureEnabled": false
+      "package": "com.gggodlin.linklock",
+      "versionCode": 1,
+      "predictiveBackGestureEnabled": false,
+      "intentFilters": [
+        {
+          "action": "VIEW",
+          "category": ["BROWSABLE", "DEFAULT"],
+          "data": [{ "scheme": "solana" }]
+        }
+      ]
+    },
+    "ios": {
+      "icon": "./assets/expo.icon"
     },
     "experiments": {
       "reactCompiler": true,
       "typedRoutes": true
     },
-    "icon": "./assets/images/icon.png",
-    "ios": {
-      "icon": "./assets/expo.icon"
-    },
-    "name": "Superteam Long Tail Seeker",
-    "orientation": "portrait",
     "plugins": [
       [
         "expo-dev-client",
@@ -37,15 +49,13 @@
             "image": "./assets/images/splash-icon.png",
             "imageWidth": 76
           },
-          "backgroundColor": "#208AEF"
+          "backgroundColor": "#0B1220"
         }
       ],
       "expo-status-bar",
-      "expo-font"
+      "expo-font",
+      "./plugins/withLinkLockAndroid"
     ],
-    "scheme": "superteam-long-tail-seeker",
-    "slug": "superteam-long-tail-seeker",
-    "userInterfaceStyle": "automatic",
     "web": {
       "favicon": "./assets/images/favicon.png",
       "output": "static"

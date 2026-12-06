@@ -1,10 +1,10 @@
 {
-  "name": "superteam-long-tail-seeker",
+  "name": "linklock",
   "scripts": {
     "android": "expo run:android",
     "android:build": "expo prebuild -p android",
     "build": "tsc --noEmit && npm run android:build",
-    "ci": "tsc --noEmit && npm run lint:check && npm run format:check && npm run android:build",
+    "ci": "tsc --noEmit && npm test && npm run lint:check && npm run android:build",
     "dev": "expo start --clear --dev-client --reset-cache",
     "doctor": "npx -y expo-doctor@latest",
     "format": "prettier --write .",
@@ -13,10 +13,12 @@
     "lint": "expo lint --fix",
     "lint:check": "expo lint",
     "start": "expo start",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit",
     "web": "expo start --web"
   },
-  "displayName": "Superteam Long Tail Seeker example",
-  "description": "A Solana mobile app template with Expo, React Native, Solana Kit, Mobile Wallet Adapter actions, and Uniwind.",
+  "displayName": "LinkLock",
+  "description": "Native Android Solana Pay link interceptor, canonical mint & CoinGecko fiat guard, and offline-verifiable Ed25519 rate-lock quotes for Solana Seeker.",
   "usecase": "Mobile",
   "keywords": [
     "expo",
@@ -42,6 +44,7 @@
     "@tanstack/react-query": "^5.100.14",
     "@wallet-ui/react-native-kit": "^4.4.1",
     "expo": "~58.0.20",
+    "expo-clipboard": "~58.0.4",
     "expo-constants": "~58.0.13",
     "expo-dev-client": "~58.0.16",
     "expo-font": "~58.0.10",
@@ -52,6 +55,7 @@
     "expo-system-ui": "~58.0.6",
     "heroui-native": "^1.0.3",
     "nanostores": "^1.2.0",
+    "qrcode": "^1.5.4",
     "react": "19.3.0",
     "react-dom": "19.3.0",
     "react-native": "0.88.0",
@@ -71,11 +75,13 @@
     "uniwind": "^1.7.0"
   },
   "devDependencies": {
+    "@types/qrcode": "^1.5.6",
     "@types/react": "~19.3.0",
     "eslint": "^9.25.0",
     "eslint-config-expo": "~58.0.4",
     "prettier": "^3.9.6",
-    "typescript": "~6.0.3"
+    "typescript": "~6.0.3",
+    "vitest": "^5.1.2"
   },
   "private": true
 }

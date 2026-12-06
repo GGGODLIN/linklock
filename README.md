@@ -1,63 +1,106 @@
-# superteam-long-tail-seeker
+# LinkLock — Native Android `solana:` Payment Link Interceptor & Offline Signed Rate-Lock
 
-This is an [Expo](https://expo.dev) development-client app template for Solana Mobile wallets. It uses
-[@solana/kit](https://www.solanakit.com/) and [@wallet-ui/react-native-kit](https://wallet-ui.dev/) to connect to a
-mobile wallet, read account state, and run example wallet actions.
+Built for the **CoinGecko × Superteam Long Tail Hackathon — Seeker Mobile Apps** track using the official `npx solana-mobile@latest create --template expo-kit-wallet` scaffold (`Expo 58`, `React Native 0.88`, `@solana/kit`, `@wallet-ui/react-native-kit`, `@solana-mobile/skr-domain`, `@solana-mobile/skr-genesis-token`, `react-native-mmkv`, `react-native-quick-crypto`, `heroui-native`, `uniwind`).
 
-## Technologies
+---
 
-- [@solana/kit](https://www.solanakit.com/)
-- [@wallet-ui/react-native-kit](https://wallet-ui.dev/)
-- [Expo](https://expo.dev)
-- [HeroUI Native](https://heroui.com/docs/native)
-- [Uniwind](https://uniwind.dev/) (Tailwind CSS for React Native)
+## Why LinkLock Only Makes Sense on a Phone
 
-## Included wallet flows
+Desktop browser tabs cannot intercept Android system payment links or perform face-to-face Airplane-Mode Ed25519 rate verification:
 
-- Connect and disconnect a mobile wallet.
-- Read the connected account balance and recent activity for the selected cluster.
-- Show the connected wallet's primary `.skr` domain and a "Seeker verified" badge when it holds a Seeker Genesis Token.
-- Sign a message with the connected account.
-- Sign a memo transaction.
-- Sign a Solana Sign-In payload.
-- Sign and submit a memo transaction after checking the connected account can pay the transaction fee.
+1. **OS-Level `solana:` Payment Link Guard (`Guard` Tab)**:
+   - Registers native Android `ACTION_VIEW` for `solana:` Solana Pay URIs in `AndroidManifest.xml` (`singleTask` + Expo Router `+native-intent`).
+   - Intercepts payment links *before* wallet signing to verify:
+     - **3-State Canonical Mint Authenticity**: `Verified Canonical` vs. `SPOOF ALERT` (catches fake lookalike `"USDC"` / `"JUP"` mints immediately) vs. neutral `Unverified Long-Tail SPL Mint`.
+     - **Real-Time Multi-Fiat Value & Optional Budget Drift**: Exact scaled `BigInt` math in USD, TWD, EUR, JPY, or SGD with basis-point drift against what you agreed to pay.
+     - **Top Solana DEX Pool Depth**: Live reserve TVL & payment-to-pool impact `%` via CoinGecko/GeckoTerminal `include=top_pools`.
+     - **Non-Blocking `.skr` Domain Resolution**: Resolves recipient `.skr` identity in the background (2s timeout) without delaying the guard card.
+   - Seals a tamper-evident **Pre-Sign Verification Receipt** via Mobile Wallet Adapter (`signMessages`) with `paymentStatus: "UNVERIFIED_PRE_SIGN_ONLY"` hard-encoded in the signed bytes so it can never be mistaken for payment proof.
 
-## Get started
+2. **Offline-Verifiable Fiat ↔ Solana Rate-Lock Quotes (`RateLock` & `Verify` Tabs)**:
+   - Fetches live CoinGecko pricing via our zero-PII proxy, computes exact `BigInt` ceiling token amounts, locks expiry (`5m` / `15m` / `30m`) and refund rule (`Fiat Equivalent` vs. `Fixed Token`), and signs a versioned canonical `linklock:v1` payload via Mobile Wallet Adapter.
+   - Immediately self-verifies the returned MWA `message || 64-byte signature` locally via `OKP/Ed25519` JWK before rendering a pure-SVG QR code + compact `linklock://v1/...` URI.
+   - Any counterparty verifies Ed25519 cryptographic integrity, expiry, demo flag, and 1-digit tamper resistance **100% offline in Airplane Mode** with **zero wallet connection** and **zero network requests**.
 
-1. Install dependencies.
+---
 
+## Screenshots (Real Signed Release APK on Android Pixel 9 Emulator + Fake Wallet)
+
+| 1. Android `ACTION_VIEW` Spoof Mint Catch | 2. Live CoinGecko Fiat Drift (+23.83%) | 3. MWA Signed Rate-Lock SVG QR | 4. Airplane Mode Offline Ed25519 Verify |
+|---|---|---|---|
+| ![Spoof Guard](docs/screens/01-spoof-guard.png) | ![Fiat Drift](docs/screens/02-fiat-drift.png) | ![RateLock QR](docs/screens/03-ratelock-qr.png) | ![Airplane Verify](docs/screens/04-offline-airplane-verify.png) |
+
+---
+
+## CoinGecko Data Integration (Zero API Keys in APK)
+
+- **Zero Secrets in APK or Git**: All CoinGecko and GeckoTerminal requests route through the standalone serverless proxy in [`proxy/`](proxy/). No CoinGecko API keys are ever bundled into the Android APK.
+- **Privacy-Preserving Proxy Contract**: `GET /api/v1/quote?mint=<SOL|Base58>&fiat=<USD|TWD|EUR|JPY|SGD>` strictly accepts only `mint` and `fiat` (any unexpected query parameter returns `HTTP 400`). Recipient addresses, payment amounts, memos, and wallet public keys stay strictly on-device.
+- **Endpoints Used**:
+  - `GET /api/v3/simple/price` (live SOL & multi-fiat FX rates in USD/TWD/EUR/JPY/SGD with `include_last_updated_at=true`)
+  - `GET /api/v3/onchain/networks/solana/tokens/{mint}?include=top_pools` (CoinGecko Demo/Pro when `COINGECKO_API_KEY` is configured on Vercel) with automatic keyless fallback to `https://api.geckoterminal.com/api/v2/networks/solana/tokens/{mint}?include=top_pools` (fetches token price + top Solana DEX pool TVL in 1 call).
+  - In-flight request coalescing, 25s in-memory TTL cache, 3.5s upstream timeout, per-IP rate limiting, and `GET /api/v1/health`.
+- **Visible Attribution**: Every market data view displays **Data provided by CoinGecko** linking to [https://www.coingecko.com/en/api](https://www.coingecko.com/en/api).
+
+---
+
+## Solana Mobile Integration
+
+- **Official Scaffold**: Created with `npx solana-mobile@latest create --template expo-kit-wallet`.
+- **Mobile Wallet Adapter (MWA)**: Uses `@wallet-ui/react-native-kit` (`useMobileWallet`) for `connect` and `signMessages`. Per MWA spec (`sign_messages`), `extractMwaSignature()` verifies the returned message prefix byte-for-byte against the canonical payload before extracting the trailing 64-byte Ed25519 signature.
+- **Hermes Offline Ed25519 Verification**: Imports 32-byte Solana public keys as explicit `OKP/Ed25519` JWKs via `react-native-quick-crypto` (`globalThis.crypto.subtle`), tested end-to-end on the signed Hermes Release APK in Airplane Mode.
+- **Seeker Ecosystem Hooks**: Integrates `@solana-mobile/skr-domain` (non-blocking `.skr` reverse resolution) and `@solana-mobile/skr-genesis-token` (honest `Seeker Genesis Verified` vs. `Non-Seeker / Emulator` indicator).
+
+---
+
+## 60-Second Judge Verification Guide (Android Phone or Emulator + Fake Wallet)
+
+1. Install the signed Release APK (`LinkLock`, `com.gggodlin.linklock`) from GitHub Releases on any Android device or emulator with a Solana MWA wallet (or Fake Wallet).
+2. **Instant Value (0 Wallet Required)**: On the **Guard** tab, tap **Spoof USDC** (catches fake lookalike mint) and **Fiat Drift** (shows live CoinGecko `JUP` USD value, `+23%+` budget drift alert, and `$1.3M+` Meteora top pool TVL).
+3. **Test Real Android `ACTION_VIEW` Interception**:
    ```bash
-   npm install
+   adb shell "am start -a android.intent.action.VIEW -d 'solana:vines1vzrYbzLMRdu58ou5XTby4qAqVRLmqo36NKPTg?amount=250&spl-token=FakeUSDCMint1111111111111111111111111111111&label=Invoice%20USDC&message=250%20USDC'"
    ```
+   LinkLock launches directly with `INTERCEPTED VIA ANDROID ACTION_VIEW` and flags `SPOOF ALERT`.
+4. **Sign Live Rate-Lock via MWA**: Open **RateLock**, tap **Connect MWA & Sign Rate-Lock** → authorize Fake Wallet → tap **Sign Offline-Verifiable Rate-Lock (MWA)** → approve `SIGN MESSAGE(S)`. LinkLock self-verifies the Ed25519 signature locally and renders the SVG QR.
+5. **Prove 100% Offline Airplane-Mode Verification**: Turn **ON Airplane Mode**, tap **Verify Offline Now** → shows `[VALID]` (`0 network calls`), then tap **Tamper 1 Digit (Test)** → flips immediately to `[INVALID_SIGNATURE]`.
 
-2. Build and run the Android development client.
+---
 
-   ```bash
-   npm run android
-   ```
+## Local Development & Build
 
-This template depends on native modules and `expo-dev-client`, so use a development build instead of Expo Go.
+### 1. Proxy (`proxy/`)
 
-You can start developing by editing the files inside the `src` directory. Expo Router routes live in `src/app`, and
-feature code lives in `src/features`.
+```bash
+cd proxy
+cp .env.example .env.local   # Optional: leave COINGECKO_API_KEY empty for keyless GeckoTerminal mode
+npm install
+npm run typecheck
+PORT=18787 node dev-server.ts
+```
 
-## Wallet and network notes
+Deploy `proxy/` independently to Vercel (`vercel --prod`), then set `EXPO_PUBLIC_LINKLOCK_PROXY_URL` to your deployed `https://<your-proxy>.vercel.app` URL.
 
-- Devnet and Testnet have default RPC URLs. Localhost and Mainnet are disabled until you add an RPC URL in
-  Settings > Cluster.
-- The `.skr` domain and Seeker Genesis Token lookups always read from mainnet through the public
-  `https://api.mainnet-beta.solana.com` RPC, whichever cluster is selected.
-- The app asks the selected mobile wallet to approve connection, message signing, sign-in, transaction signing, and
-  transaction submission requests.
-- The sign-and-send demo creates a Memo Program transaction with the text entered in the app. It checks the wallet
-  balance for the estimated fee before submitting.
+### 2. Mobile App (Root)
 
-## Learn more
+```bash
+cp .env.example .env.local
+npm install
+npm run typecheck
+npm test                     # 19 deterministic pure-TS core + proxy + Ed25519 vector tests
+npm run lint:check
+```
 
-To learn more about developing your project with Expo, look at the following resources:
+Build a standalone signed Release APK (keep signing keystore outside the repo in `~/.config/linklock/signing.properties` or `LINKLOCK_SIGNING_PROPS`):
 
-- [Expo documentation](https://docs.expo.dev/): Learn fundamentals, or go into advanced topics with our [guides](https://docs.expo.dev/guides).
-- [Solana documentation](https://solana.com/docs): Learn how to build on Solana.
-- [Solana Kit documentation](https://www.solanakit.com/): Learn how to use the JavaScript SDK for Solana.
-- [Uniwind documentation](https://uniwind.dev/): Learn how to style your app with Tailwind CSS.
-- [Wallet UI documentation](https://wallet-ui.dev/): Learn how to build wallet-enabled Solana apps on web and mobile.
+```bash
+EXPO_PUBLIC_LINKLOCK_PROXY_URL=https://<your-proxy>.vercel.app npx expo prebuild -p android --clean --no-install
+cd android
+EXPO_PUBLIC_LINKLOCK_PROXY_URL=https://<your-proxy>.vercel.app ./gradlew assembleRelease
+```
+
+---
+
+## License
+
+MIT — see [LICENSE](LICENSE).
