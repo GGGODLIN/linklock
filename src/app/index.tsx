@@ -52,18 +52,6 @@ function mapClusterToNetwork(clusterId: string): SolanaNetwork {
   return 'devnet'
 }
 
-async function resolveSkrWithTimeout(recipient: string): Promise<string | null> {
-  try {
-    const result = await Promise.race([
-      getPrimarySkrDomain(mainnetRpc, recipient as Address),
-      new Promise<null>((resolve) => setTimeout(() => resolve(null), SKR_TIMEOUT_MS)),
-    ])
-    return typeof result === 'string' && result.length > 0 ? result : null
-  } catch {
-    return null
-  }
-}
-
 export default function GuardScreen() {
   const router = useRouter()
   const { account, connect, signMessages } = useMobileWallet()
@@ -86,15 +74,37 @@ export default function GuardScreen() {
   const [signDiagnostic, setSignDiagnostic] = useState<DiagnosticRecord | null>(null)
   const [copiedBanner, setCopiedBanner] = useState<string | null>(null)
 
-  // Opt-in recipient .skr lookup state (ts #9: recipient never leaves device to RPC unless user taps Resolve).
+  // Opt-in recipient .skr lookup state (ts #9 + M4: distinguishes RPC error so retry stays visible).
   const [skrLookupState, setSkrLookupState] = useState<{
     recipient: string
     domain: string | null
     checked: boolean
+    rpcError: boolean
   } | null>(null)
   const [resolvingSkr, setResolvingSkr] = useState(false)
 
-  const snapshotKey = `${rawUri.trim()}|${selectedFiat}|${agreedBudget.trim()}|${cluster.id}`
+  const parsedResult = useMemo(() => parseSolanaPayUri(rawUri), [rawUri])
+  const parsed = parsedResult.ok ? parsedResult.value : null
+  const activeMint = parsed ? (parsed.splToken ?? 'SOL') : null
+
+  const quoteQuery = useQuery({
+    queryKey: ['linklock-quote', activeMint, selectedFiat],
+    enabled: Boolean(activeMint),
+    staleTime: 20_000,
+    queryFn: async () => {
+      const res = await fetchMarketQuote(activeMint!, selectedFiat)
+      recordDiagnostic(res.diagnostic)
+      return res
+    },
+  })
+
+  const quote = quoteQuery.data?.quote ?? null
+  const quoteError = quoteQuery.data?.error ?? null
+  const loadingQuote = quoteQuery.isFetching
+  const diagnostic = signDiagnostic ?? quoteQuery.data?.diagnostic ?? null
+
+  // Include signer pubkey & quote version in snapshotKey so account switches or refreshes invalidate stale receipts (ts M3).
+  const snapshotKey = `${rawUri.trim()}|${selectedFiat}|${agreedBudget.trim()}|${cluster.id}|${account?.address ?? ''}|${quoteQuery.dataUpdatedAt}`
   const latestSnapshotKeyRef = useRef(snapshotKey)
   useEffect(() => {
     latestSnapshotKeyRef.current = snapshotKey
@@ -120,26 +130,6 @@ export default function GuardScreen() {
     })
   }, [])
 
-  const parsedResult = useMemo(() => parseSolanaPayUri(rawUri), [rawUri])
-  const parsed = parsedResult.ok ? parsedResult.value : null
-  const activeMint = parsed ? (parsed.splToken ?? 'SOL') : null
-
-  const quoteQuery = useQuery({
-    queryKey: ['linklock-quote', activeMint, selectedFiat],
-    enabled: Boolean(activeMint),
-    staleTime: 20_000,
-    queryFn: async () => {
-      const res = await fetchMarketQuote(activeMint!, selectedFiat)
-      recordDiagnostic(res.diagnostic)
-      return res
-    },
-  })
-
-  const quote = quoteQuery.data?.quote ?? null
-  const quoteError = quoteQuery.data?.error ?? null
-  const loadingQuote = quoteQuery.isFetching
-  const diagnostic = signDiagnostic ?? quoteQuery.data?.diagnostic ?? null
-
   const currentRecipientSkr =
     parsed && skrLookupState && skrLookupState.recipient === parsed.recipient ? skrLookupState : null
 
@@ -153,9 +143,10 @@ export default function GuardScreen() {
     return assessPoolDepth(parsed.amount, quote)
   }, [parsed, quote])
 
+  // Preserve full 12-decimal fixed-point precision for drift calculation (tv §2.6).
   const computedFiatValue = useMemo(() => {
     if (!parsed?.amount || !quote?.priceFiat) return null
-    return multiplyDecimals(parsed.amount, quote.priceFiat, 4)
+    return multiplyDecimals(parsed.amount, quote.priceFiat, 12)
   }, [parsed, quote])
 
   const driftBps = useMemo(() => {
@@ -163,16 +154,28 @@ export default function GuardScreen() {
     return computeFiatDriftBps(computedFiatValue, agreedBudget.trim())
   }, [computedFiatValue, agreedBudget])
 
-  // Seat 5 + ts #4: require loaded quote response & explicit positive amount before allowing signing.
+  // Seat 5 + ts #2 + ts M1: require valid priced quote & u64 base-unit bounds before allowing signing.
   const canSignReason = useMemo(() => {
     if (!parsed || !authenticity || !poolDepth) return 'Enter a valid solana: payment link first.'
     if (!parsed.amount || !isPositiveDecimal(parsed.amount)) {
       return 'Payment link must include a positive amount to seal a pre-sign receipt.'
     }
     if (loadingQuote) return 'Waiting for CoinGecko proxy response...'
-    if (!quote) return 'Market quote unavailable — cannot seal a price-verified receipt.'
+    if (
+      !quote ||
+      !quote.tokenFound ||
+      !quote.priceFiat ||
+      !isPositiveDecimal(quote.priceFiat) ||
+      !computedFiatValue ||
+      !isPositiveDecimal(computedFiatValue)
+    ) {
+      return 'Unpriced mint or unavailable quote — cannot seal a price-verified receipt.'
+    }
+    if (!quote.priceSourceTimestamp) {
+      return 'Upstream CoinGecko timestamp unavailable — cannot seal a live price receipt.'
+    }
     return null
-  }, [parsed, authenticity, poolDepth, loadingQuote, quote])
+  }, [parsed, authenticity, poolDepth, loadingQuote, quote, computedFiatValue])
 
   async function handlePasteUri() {
     try {
@@ -210,8 +213,14 @@ export default function GuardScreen() {
     setResolvingSkr(true)
     const target = parsed.recipient
     try {
-      const domain = await resolveSkrWithTimeout(target)
-      setSkrLookupState({ recipient: target, domain, checked: true })
+      const result = await Promise.race([
+        getPrimarySkrDomain(mainnetRpc, target as Address),
+        new Promise<never>((_, reject) => setTimeout(() => reject(new Error('RPC_TIMEOUT')), SKR_TIMEOUT_MS)),
+      ])
+      const domain = typeof result === 'string' && result.length > 0 ? result : null
+      setSkrLookupState({ recipient: target, domain, checked: true, rpcError: false })
+    } catch {
+      setSkrLookupState({ recipient: target, domain: null, checked: false, rpcError: true })
     } finally {
       setResolvingSkr(false)
     }
@@ -241,8 +250,8 @@ export default function GuardScreen() {
           : authenticity.verdict === 'SPOOF_MISMATCH'
             ? `UNVERIFIED_${authenticity.claimedSymbol ?? 'SPL'}_SPOOF`
             : (quote.symbol ?? 'UNKNOWN_SPL')
-      const unitPrice = quote.priceFiat ?? '0'
-      const fiatVal = computedFiatValue ?? '0'
+      const unitPrice = quote.priceFiat!
+      const fiatVal = computedFiatValue!
       const trimmedBudget = agreedBudget.trim()
 
       const payload: PreSignCheckPayloadV1 = {
@@ -265,7 +274,7 @@ export default function GuardScreen() {
         mintVerdict: authenticity.verdict,
         poolDepthTier: poolDepth.tier,
         topPoolReserveUsd: poolDepth.reserveUsd,
-        priceSourceTimestamp: quote.priceSourceTimestamp ?? new Date(now).toISOString(),
+        priceSourceTimestamp: quote.priceSourceTimestamp!,
         signedAt: new Date(now).toISOString(),
         expiresAt: new Date(now + 15 * 60 * 1000).toISOString(),
       }
@@ -572,7 +581,7 @@ export default function GuardScreen() {
                         onPress={() => void handleResolveRecipientSkr()}
                       >
                         <Text className="text-[10px] font-semibold text-indigo-600 dark:text-indigo-400">
-                          {resolvingSkr ? '...' : 'Resolve .skr'}
+                          {resolvingSkr ? '...' : currentRecipientSkr?.rpcError ? 'Retry .skr' : 'Resolve .skr'}
                         </Text>
                       </Pressable>
                     ) : null}

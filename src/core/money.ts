@@ -167,16 +167,32 @@ export function computeFiatDriftBps(actualFiat: string, agreedFiat: string): num
   return Number(bps)
 }
 
+export function checkAmountWithinU64(amountStr: string, decimals: number): string | null {
+  const norm = normalizeDecimalString(amountStr)
+  if (!norm || norm.startsWith('-')) return 'Amount must be a non-negative decimal.'
+  const unsigned = norm.replace(/^\+/, '')
+  const [whole, frac = ''] = unsigned.split('.')
+  if (frac.length > decimals) {
+    return `Amount "${amountStr}" has ${frac.length} decimal places, exceeding token precision (${decimals}).`
+  }
+  const padded = frac.padEnd(decimals, '0')
+  const baseUnits = BigInt(`${whole || '0'}${padded}`)
+  if (baseUnits > 18_446_744_073_709_551_615n) {
+    return `Amount "${amountStr}" exceeds Solana u64 base-unit maximum.`
+  }
+  return null
+}
+
 /**
  * Computes payment size relative to top Solana DEX pool reserve in basis points (100 bps = 1.00%).
- * Returns null if out of safe bounds.
+ * Returns 'OVERFLOW' when ratio exceeds MAX_SAFE_BPS so risk classification never inverts to DEEP.
  */
-export function computePoolImpactBps(paymentUsd: string, reserveUsd: string): number | null {
+export function computePoolImpactBps(paymentUsd: string, reserveUsd: string): number | 'OVERFLOW' | null {
   const pay = parseDecimalToScaled(paymentUsd)
   const res = parseDecimalToScaled(reserveUsd)
   if (pay === null || res === null || res <= 0n || pay < 0n) return null
   const bps = (pay * 10_000n) / res
-  if (bps > MAX_SAFE_BPS) return null
+  if (bps > MAX_SAFE_BPS) return 'OVERFLOW'
   return Number(bps)
 }
 

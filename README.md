@@ -14,7 +14,7 @@ Desktop browser tabs cannot intercept Android system payment links or perform fa
      - **3-State Canonical Mint Authenticity**: `Verified Canonical` vs. `SPOOF ALERT` (catches fake lookalike `"USDC"` / `"JUP"` mints immediately) vs. neutral `Unverified Long-Tail SPL Mint`.
      - **Real-Time Multi-Fiat Value & Optional Budget Drift**: Exact scaled `BigInt` math in USD, TWD, EUR, JPY, or SGD with basis-point drift against what you agreed to pay.
      - **Top Solana DEX Pool Depth**: Live reserve TVL & payment-to-pool impact `%` via CoinGecko/GeckoTerminal `include=top_pools`.
-     - **Non-Blocking `.skr` Domain Resolution**: Resolves recipient `.skr` identity in the background (2s timeout) without delaying the guard card.
+     - **Opt-In `.skr` Domain Resolution**: Resolves recipient `.skr` identity via Solana Mainnet RPC only when the user explicitly taps **Resolve .skr** (2s timeout, with explicit retry on RPC error).
    - Seals a tamper-evident **Pre-Sign Verification Receipt** via Mobile Wallet Adapter (`signMessages`) with `paymentStatus: "UNVERIFIED_PRE_SIGN_ONLY"` hard-encoded in the signed bytes so it can never be mistaken for payment proof.
 
 2. **Offline-Verifiable Fiat ↔ Solana Rate-Lock Quotes (`RateLock` & `Verify` Tabs)**:

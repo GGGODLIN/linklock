@@ -61,11 +61,26 @@ let fxCache: CacheEntry<FxSnapshot> | null = null
 let inflightFx: Promise<FxSnapshot> | null = null
 const ipHits = new Map<string, number[]>()
 
+const COINGECKO_ID_BY_MINT: Record<string, string> = {
+  SOL: 'solana',
+  EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v: 'usd-coin',
+  JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN: 'jupiter-exchange-solana',
+  DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263: 'bonk',
+}
+
+interface TokenUpstreamPrice {
+  usd: string
+  byFiat: Record<SupportedFiat, string>
+  timestamp: string | null
+  volume24hUsd: string | null
+}
+
 interface FxSnapshot {
   ratesPerUsd: Record<SupportedFiat, string>
   solUsd: string
   solByFiat: Record<SupportedFiat, string>
   solVolume24hUsd: string | null
+  tokensByMint: Record<string, TokenUpstreamPrice>
   timestamp: string | null
   timestampSource: 'coingecko_upstream' | 'fallback_snapshot' | 'unavailable'
   source: 'coingecko_pro' | 'coingecko_demo' | 'coingecko_public' | 'fallback_snapshot'
@@ -417,7 +432,7 @@ async function fetchFxSnapshot(): Promise<FxSnapshot> {
 
   inflightFx = (async (): Promise<FxSnapshot> => {
     const cg = buildCoinGeckoHeaders()
-    const url = `${cg.baseUrl}/simple/price?ids=solana,usd-coin&vs_currencies=usd,twd,eur,jpy,sgd&include_24hr_vol=true&include_last_updated_at=true`
+    const url = `${cg.baseUrl}/simple/price?ids=solana,usd-coin,jupiter-exchange-solana,bonk&vs_currencies=usd,twd,eur,jpy,sgd&include_24hr_vol=true&include_last_updated_at=true`
     try {
       const res = await fetchJsonWithTimeout(url, cg.headers)
       if (res.status === 200 && res.data && typeof res.data === 'object') {
@@ -444,6 +459,29 @@ async function fetchFxSnapshot(): Promise<FxSnapshot> {
           const hasUpstreamTs =
             typeof sol?.last_updated_at === 'number' && Number.isFinite(sol.last_updated_at) && sol.last_updated_at > 0
 
+          const tokensByMint: Record<string, TokenUpstreamPrice> = {}
+          for (const [mintKey, cgId] of Object.entries(COINGECKO_ID_BY_MINT)) {
+            const entry = body[cgId]
+            if (!entry) continue
+            const pUsd = toDecimalString(entry.usd)
+            const pTwd = toDecimalString(entry.twd)
+            const pEur = toDecimalString(entry.eur)
+            const pJpy = toDecimalString(entry.jpy)
+            const pSgd = toDecimalString(entry.sgd)
+            if (pUsd && pTwd && pEur && pJpy && pSgd) {
+              const tsValid =
+                typeof entry.last_updated_at === 'number' &&
+                Number.isFinite(entry.last_updated_at) &&
+                entry.last_updated_at > 0
+              tokensByMint[mintKey] = {
+                usd: pUsd,
+                byFiat: { USD: pUsd, TWD: pTwd, EUR: pEur, JPY: pJpy, SGD: pSgd },
+                timestamp: tsValid ? new Date((entry.last_updated_at as number) * 1000).toISOString() : null,
+                volume24hUsd: toDecimalString(entry.usd_24h_vol),
+              }
+            }
+          }
+
           const snapshot: FxSnapshot = {
             ratesPerUsd: {
               USD: '1',
@@ -461,6 +499,7 @@ async function fetchFxSnapshot(): Promise<FxSnapshot> {
               SGD: solSgd,
             },
             solVolume24hUsd: toDecimalString(sol?.usd_24h_vol),
+            tokensByMint,
             timestamp: hasUpstreamTs ? new Date((sol.last_updated_at as number) * 1000).toISOString() : null,
             timestampSource: hasUpstreamTs ? 'coingecko_upstream' : 'unavailable',
             source: cg.source,
@@ -485,7 +524,8 @@ async function fetchFxSnapshot(): Promise<FxSnapshot> {
         JPY: multiplyDecimalStrings(fallbackSolUsd, FALLBACK_FX_RATES.JPY),
         SGD: multiplyDecimalStrings(fallbackSolUsd, FALLBACK_FX_RATES.SGD),
       },
-      solVolume24hUsd: FALLBACK_TOKENS.SOL.topPool.volume24hUsd,
+      solVolume24hUsd: null,
+      tokensByMint: {},
       timestamp: null,
       timestampSource: 'fallback_snapshot',
       source: 'fallback_snapshot',
@@ -653,9 +693,10 @@ function buildFallbackQuote(mint: string, fiat: SupportedFiat, reason: string): 
     priceUsd: fb.priceUsd,
     priceFiat: multiplyDecimalStrings(fb.priceUsd, fx),
     fxRatePerUsd: fx,
-    topPool: fb.topPool,
-    totalReserveUsd: fb.topPool.reserveUsd,
-    volume24hUsd: fb.topPool.volume24hUsd,
+    // Never inject hardcoded pool liquidity on fallback snapshots (ts M5).
+    topPool: null,
+    totalReserveUsd: null,
+    volume24hUsd: null,
     priceSourceTimestamp: null,
     priceTimestampSource: 'fallback_snapshot',
     dataSource: 'fallback_snapshot',
@@ -743,10 +784,11 @@ export async function getMarketQuote(
           topPool: null,
           totalReserveUsd: null,
           volume24hUsd: null,
-          priceSourceTimestamp: fx.timestamp,
-          priceTimestampSource: fx.timestampSource,
+          // Unlisted/404 mints have no token price and cannot be treated as live priced quotes (ts #2).
+          priceSourceTimestamp: null,
+          priceTimestampSource: 'unavailable',
           dataSource: token.source,
-          isLive: fx.isLive,
+          isLive: false,
           staleWarning: null,
           attribution: {
             text: 'Data provided by CoinGecko',
@@ -759,11 +801,13 @@ export async function getMarketQuote(
 
       if (token.found && token.priceUsd) {
         const fxRate = fx.ratesPerUsd[fiat]
-        const fxLiveOrUsd = fiat === 'USD' ? true : fx.isLive
-        // GeckoTerminal token endpoint does not carry an upstream per-token last_updated_at;
-        // anchor timestamp to CoinGecko FX timestamp when available (or explicit spot fetch metadata).
-        const ts = fx.timestamp
-        const tsSource: ProxyQuoteV1['priceTimestampSource'] = ts ? 'coingecko_upstream' : 'unavailable'
+        // Use the token's own upstream CoinGecko price & last_updated_at when available (SOL/USDC/JUP/BONK);
+        // never borrow SOL's last_updated_at for another token (ts #3).
+        const cgTokenPrice = fx.tokensByMint[mint] ?? null
+        const tokenTs = cgTokenPrice?.timestamp ?? null
+        const tokenHasUpstreamTs = tokenTs !== null
+        const effectivePriceUsd = cgTokenPrice?.usd ?? token.priceUsd
+        const effectivePriceFiat = cgTokenPrice?.byFiat[fiat] ?? multiplyDecimalStrings(token.priceUsd, fxRate)
         const result: ProxyQuoteV1 = {
           schemaVersion: '1.0',
           network: 'mainnet-beta',
@@ -773,20 +817,19 @@ export async function getMarketQuote(
           symbol: token.symbol,
           name: token.name,
           decimals: token.decimals,
-          priceUsd: token.priceUsd,
-          priceFiat: multiplyDecimalStrings(token.priceUsd, fxRate),
+          priceUsd: effectivePriceUsd,
+          priceFiat: effectivePriceFiat,
           fxRatePerUsd: fxRate,
           topPool: token.topPool,
           totalReserveUsd: token.totalReserveUsd,
-          volume24hUsd: token.volume24hUsd,
-          priceSourceTimestamp: ts,
-          priceTimestampSource: tsSource,
-          dataSource: token.source,
-          isLive: fxLiveOrUsd && ts !== null,
-          staleWarning:
-            !fxLiveOrUsd || ts === null
-              ? 'CoinGecko FX/timestamp unavailable; live Rate-Lock signing disabled until fresh upstream timestamp arrives.'
-              : null,
+          volume24hUsd: cgTokenPrice?.volume24hUsd ?? token.volume24hUsd,
+          priceSourceTimestamp: tokenTs,
+          priceTimestampSource: tokenHasUpstreamTs ? 'coingecko_upstream' : 'unavailable',
+          dataSource: cgTokenPrice ? fx.source : token.source,
+          isLive: tokenHasUpstreamTs,
+          staleWarning: tokenHasUpstreamTs
+            ? null
+            : 'Token on-chain spot quote lacks an upstream per-token timestamp; live Rate-Lock signing is disabled for this asset.',
           attribution: {
             text: 'Data provided by CoinGecko',
             url: 'https://www.coingecko.com/en/api',

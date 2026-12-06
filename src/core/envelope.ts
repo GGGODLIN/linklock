@@ -319,10 +319,11 @@ export function tamperEnvelopeOneDigit(uri: string): string | null {
   const decoded = decodeSignedEnvelopeUri(uri)
   if (!decoded.ok) return null
   const orig = decoded.payload.tokenAmount
+  // Find first digit and replace with a different non-zero digit so positive-amount schema stays valid (ts M6).
   const digitIdx = orig.search(/[0-9]/)
   if (digitIdx === -1) return null
   const currentDigit = Number.parseInt(orig[digitIdx], 10)
-  const nextDigit = String((currentDigit + 1) % 10)
+  const nextDigit = currentDigit === 9 ? '1' : String(currentDigit + 1)
   const mutatedAmount = `${orig.slice(0, digitIdx)}${nextDigit}${orig.slice(digitIdx + 1)}`
   const mutatedPayload: LinkLockPayloadV1 = {
     ...decoded.payload,

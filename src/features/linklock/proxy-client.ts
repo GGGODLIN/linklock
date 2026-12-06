@@ -77,8 +77,55 @@ export function validateProxyQuoteResponse(
   ) {
     return { ok: false, error: 'Proxy response has invalid priceSourceTimestamp.' }
   }
+  if (rec.symbol !== null && typeof rec.symbol !== 'string') {
+    return { ok: false, error: 'Proxy response has invalid symbol type.' }
+  }
+  if (rec.name !== null && typeof rec.name !== 'string') {
+    return { ok: false, error: 'Proxy response has invalid name type.' }
+  }
+  if (
+    rec.decimals !== null &&
+    (typeof rec.decimals !== 'number' || !Number.isInteger(rec.decimals) || rec.decimals < 0 || rec.decimals > 18)
+  ) {
+    return { ok: false, error: 'Proxy response has invalid decimals.' }
+  }
+  if (
+    rec.totalReserveUsd !== null &&
+    (typeof rec.totalReserveUsd !== 'string' || !isNonNegativeDecimal(rec.totalReserveUsd))
+  ) {
+    return { ok: false, error: 'Proxy response has invalid totalReserveUsd.' }
+  }
+  if (rec.volume24hUsd !== null && (typeof rec.volume24hUsd !== 'string' || !isNonNegativeDecimal(rec.volume24hUsd))) {
+    return { ok: false, error: 'Proxy response has invalid volume24hUsd.' }
+  }
+  if (rec.staleWarning !== null && typeof rec.staleWarning !== 'string') {
+    return { ok: false, error: 'Proxy response has invalid staleWarning.' }
+  }
+  if (rec.topPool !== null) {
+    if (typeof rec.topPool !== 'object' || Array.isArray(rec.topPool)) {
+      return { ok: false, error: 'Proxy response has invalid topPool object.' }
+    }
+    const pool = rec.topPool as Record<string, unknown>
+    if (
+      typeof pool.address !== 'string' ||
+      typeof pool.name !== 'string' ||
+      typeof pool.dex !== 'string' ||
+      typeof pool.reserveUsd !== 'string' ||
+      !isNonNegativeDecimal(pool.reserveUsd) ||
+      (pool.volume24hUsd !== null &&
+        (typeof pool.volume24hUsd !== 'string' || !isNonNegativeDecimal(pool.volume24hUsd)))
+    ) {
+      return { ok: false, error: 'Proxy response has malformed topPool fields.' }
+    }
+  }
   if (rec.isLive && rec.dataSource === 'fallback_snapshot') {
     return { ok: false, error: 'Invalid proxy quote: fallback_snapshot cannot claim isLive=true.' }
+  }
+  if (rec.isLive && (!rec.tokenFound || rec.priceFiat === null || rec.priceSourceTimestamp === null)) {
+    return {
+      ok: false,
+      error: 'Invalid proxy quote: isLive=true requires tokenFound, priceFiat, and priceSourceTimestamp.',
+    }
   }
 
   return { ok: true, quote: rec as unknown as ProxyQuoteV1 }

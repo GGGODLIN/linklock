@@ -140,9 +140,11 @@ export async function verifySignedEnvelope(rawInput: string, nowMs = Date.now())
     }
   }
 
+  const signedMs = Date.parse(decoded.payload.signedAt)
   const expiresMs = Date.parse(decoded.payload.expiresAt)
   const deltaMs = expiresMs - nowMs
-  if (deltaMs < 0) {
+  // Strict half-open validity interval [signedAt, expiresAt): expired at or after expiresAt (ts M6).
+  if (deltaMs <= 0) {
     return {
       status: 'VALID_EXPIRED',
       headline: 'Signature Valid — Quote Expired',
@@ -152,6 +154,22 @@ export async function verifySignedEnvelope(rawInput: string, nowMs = Date.now())
       signatureBase64Url: decoded.signatureBase64Url,
       canonicalMessage: decoded.canonicalMessage,
       expiredByMs: Math.abs(deltaMs),
+      remainingMs: 0,
+      checkedAtIso,
+      elapsedMs: Date.now() - start,
+    }
+  }
+
+  if (nowMs < signedMs) {
+    return {
+      status: 'VALID_EXPIRED',
+      headline: 'Signature Valid — Signed Timestamp Is in the Future',
+      detail:
+        'The Ed25519 signature is authentic, but this quote signedAt timestamp is ahead of your device clock. Check device time before relying on its expiry.',
+      payload: decoded.payload,
+      signatureBase64Url: decoded.signatureBase64Url,
+      canonicalMessage: decoded.canonicalMessage,
+      expiredByMs: signedMs - nowMs,
       remainingMs: 0,
       checkedAtIso,
       elapsedMs: Date.now() - start,

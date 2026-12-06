@@ -1,8 +1,8 @@
 import { decodeBase58 } from './base58'
+import { checkAmountWithinU64 } from './money'
 import { findCanonicalByMint } from './registry'
 import type { ParsedSolanaPayUri } from './types'
 
-const MAX_U64 = 18_446_744_073_709_551_615n
 // Solana Pay spec forbids scientific notation and signs in `amount`.
 const SOLANA_PAY_AMOUNT_RE = /^\d+(?:\.\d+)?$/
 const SINGLE_VALUE_KEYS = new Set(['amount', 'spl-token', 'label', 'message', 'memo'])
@@ -27,19 +27,6 @@ export type ParseSolanaPayResult =
         | 'UNSUPPORTED_TRANSACTION_REQUEST'
       message: string
     }
-
-function checkBaseUnitBounds(amountStr: string, decimals: number): string | null {
-  const [whole, frac = ''] = amountStr.split('.')
-  if (frac.length > decimals) {
-    return `Amount "${amountStr}" has ${frac.length} decimal places, exceeding token precision (${decimals}).`
-  }
-  const padded = frac.padEnd(decimals, '0')
-  const baseUnits = BigInt(`${whole}${padded}`)
-  if (baseUnits > MAX_U64) {
-    return `Amount "${amountStr}" exceeds Solana u64 base-unit maximum.`
-  }
-  return null
-}
 
 /**
  * Single Solana Pay transfer request parser shared across Android ACTION_VIEW,
@@ -120,15 +107,22 @@ export function parseSolanaPayUri(rawInput: string): ParseSolanaPayResult {
     }
     const canonical = findCanonicalByMint(splToken ?? 'SOL')
     if (canonical) {
-      const boundErr = checkBaseUnitBounds(amountRaw, canonical.decimals)
+      const boundErr = checkAmountWithinU64(amountRaw, canonical.decimals)
       if (boundErr) {
         return { ok: false, code: 'INVALID_AMOUNT', message: boundErr }
       }
-    } else if ((amountRaw.split('.')[1]?.length ?? 0) > 12) {
-      return {
-        ok: false,
-        code: 'INVALID_AMOUNT',
-        message: `Amount "${amountRaw}" exceeds maximum supported precision (12 decimal places).`,
+    } else {
+      // Unverified long-tail SPL: enforce integer <= u64 max and at most 12 decimals.
+      const boundErr = checkAmountWithinU64(amountRaw.split('.')[0], 0)
+      if (boundErr) {
+        return { ok: false, code: 'INVALID_AMOUNT', message: boundErr }
+      }
+      if ((amountRaw.split('.')[1]?.length ?? 0) > 12) {
+        return {
+          ok: false,
+          code: 'INVALID_AMOUNT',
+          message: `Amount "${amountRaw}" exceeds maximum supported precision (12 decimal places).`,
+        }
       }
     }
     amount = amountRaw

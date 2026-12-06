@@ -6,7 +6,14 @@ import { useRouter } from 'expo-router'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { ActivityIndicator, Pressable, ScrollView, Text, TextInput, View } from 'react-native'
 import { SafeAreaView } from 'react-native-safe-area-context'
-import { CANONICAL_MAINNET_MINTS, divideDecimals, formatFiatDisplay, isPositiveDecimal, SUPPORTED_FIATS } from '@/core'
+import {
+  CANONICAL_MAINNET_MINTS,
+  checkAmountWithinU64,
+  divideDecimals,
+  formatFiatDisplay,
+  isPositiveDecimal,
+  SUPPORTED_FIATS,
+} from '@/core'
 import type {
   DiagnosticRecord,
   RateLockQuotePayloadV1,
@@ -54,14 +61,6 @@ export default function RateLockScreen() {
   const [signDiagnostic, setSignDiagnostic] = useState<DiagnosticRecord | null>(null)
   const [copiedBanner, setCopiedBanner] = useState<string | null>(null)
 
-  const formKey = `${selectedMint}|${selectedFiat}|${fiatAmount.trim()}|${expiryMinutes}|${refundRule}|${note.trim()}|${cluster.id}`
-  const latestFormKeyRef = useRef(formKey)
-  useEffect(() => {
-    latestFormKeyRef.current = formKey
-  }, [formKey])
-
-  const signedRecord = signedState && signedState.key === formKey ? signedState.record : null
-
   const activeAsset = useMemo(
     () => ASSET_CHOICES.find((a) => a.mint === selectedMint) ?? ASSET_CHOICES[0],
     [selectedMint],
@@ -83,6 +82,15 @@ export default function RateLockScreen() {
   const loading = quoteQuery.isFetching
   const diagnostic = signDiagnostic ?? quoteQuery.data?.diagnostic ?? null
 
+  // Include signer pubkey & quote version in formKey so Refresh or wallet switch invalidates stale MWA signs (ts M3).
+  const formKey = `${selectedMint}|${selectedFiat}|${fiatAmount.trim()}|${expiryMinutes}|${refundRule}|${note.trim()}|${cluster.id}|${account?.address ?? ''}|${quoteQuery.dataUpdatedAt}`
+  const latestFormKeyRef = useRef(formKey)
+  useEffect(() => {
+    latestFormKeyRef.current = formKey
+  }, [formKey])
+
+  const signedRecord = signedState && signedState.key === formKey ? signedState.record : null
+
   const validFiatInput = isPositiveDecimal(fiatAmount.trim())
 
   const tokenAmount = useMemo(() => {
@@ -92,7 +100,7 @@ export default function RateLockScreen() {
     return computed && isPositiveDecimal(computed) ? computed : null
   }, [quote, fiatAmount, validFiatInput, activeAsset.symbol])
 
-  // Pure freshness & strict positive validation (ts #3 + tv §2.4).
+  // Pure freshness, strict positive, and u64 base-unit bounds validation (ts #3 + M1 + tv §2.4).
   const validationError = useMemo(() => {
     if (!validFiatInput) return 'Enter a positive fiat amount greater than 0.'
     if (!quote) return 'Waiting for live CoinGecko quote...'
@@ -106,8 +114,10 @@ export default function RateLockScreen() {
     if (!Number.isFinite(ts)) return 'Price source timestamp is invalid; cannot issue a live rate-lock.'
     if (fetchedAtMs - ts > MAX_PRICE_AGE_MS) return 'Price snapshot is older than 10 minutes; tap Refresh first.'
     if (!tokenAmount) return 'Computed token amount must be strictly positive.'
+    const u64Err = checkAmountWithinU64(tokenAmount, activeAsset.decimals)
+    if (u64Err) return u64Err
     return null
-  }, [validFiatInput, quote, fetchedAtMs, tokenAmount])
+  }, [validFiatInput, quote, fetchedAtMs, tokenAmount, activeAsset.decimals])
 
   async function handleSignRateLock() {
     if (!quote || !quote.priceFiat || !quote.priceSourceTimestamp || !tokenAmount || validationError) return

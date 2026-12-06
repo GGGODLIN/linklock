@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { checkRateLimit, isValidFiatParam, isValidMintParam, parseQuoteQueryParams } from '../../../proxy/lib/coingecko'
 import { validateProxyQuoteResponse } from '../../features/linklock/proxy-client'
 import {
+  assessPoolDepth,
   computeFiatDriftBps,
   computePoolImpactBps,
   divideDecimals,
@@ -12,6 +13,7 @@ import {
   parseSolanaPayUri,
   scaledToDecimal,
   serializeCanonicalPayload,
+  tamperEnvelopeOneDigit,
   encodeSignedEnvelopeUri,
   verifySignedEnvelope,
   encodeBase58,
@@ -118,6 +120,13 @@ describe('Mobile proxy client strict response validation (ts #8)', () => {
       validateProxyQuoteResponse({ ...validQuote, dataSource: 'fallback_snapshot', isLive: true }, 'SOL', 'TWD').ok,
     ).toBe(false)
     expect(validateProxyQuoteResponse({ ...validQuote, isLive: undefined }, 'SOL', 'TWD').ok).toBe(false)
+    expect(validateProxyQuoteResponse({ ...validQuote, symbol: 123 as unknown as string }, 'SOL', 'TWD').ok).toBe(false)
+    expect(
+      validateProxyQuoteResponse({ ...validQuote, topPool: { name: 'SOL/USDC' } as unknown as null }, 'SOL', 'TWD').ok,
+    ).toBe(false)
+    expect(
+      validateProxyQuoteResponse({ ...validQuote, tokenFound: false, priceFiat: null, isLive: true }, 'SOL', 'TWD').ok,
+    ).toBe(false)
   })
 })
 
@@ -175,10 +184,61 @@ describe('Signed money rounding & overflow bounds (ts #16, tv §2.6)', () => {
     expect(divideDecimals('-1', '-3', 12, 'ceil')).toBe('0.333333333334')
   })
 
-  it('returns null instead of Infinity/NaN for extreme basis-point ratios', () => {
+  it('returns OVERFLOW for extreme pool impact and classifies huge payment as THIN (never DEEP)', () => {
     expect(computeFiatDriftBps('999999999999', '0.000001')).toBeNull()
-    expect(computePoolImpactBps('999999999999', '0.000001')).toBeNull()
+    expect(computePoolImpactBps('999999999999', '0.000001')).toBe('OVERFLOW')
     expect(formatBpsAsPercent(Number.POSITIVE_INFINITY)).toBe('Out of range')
+
+    const hugePoolAssess = assessPoolDepth('200000000000', {
+      schemaVersion: '1.0',
+      network: 'mainnet-beta',
+      mint: 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v',
+      fiat: 'USD',
+      tokenFound: true,
+      symbol: 'USDC',
+      name: 'USD Coin',
+      decimals: 6,
+      priceUsd: '1',
+      priceFiat: '1',
+      fxRatePerUsd: '1',
+      topPool: { address: 'p', name: 'SOL/USDC', dex: 'orca', reserveUsd: '500000', volume24hUsd: '1000000' },
+      totalReserveUsd: '500000',
+      volume24hUsd: '1000000',
+      priceSourceTimestamp: '2026-12-06T05:00:00.000Z',
+      priceTimestampSource: 'coingecko_upstream',
+      dataSource: 'coingecko_public',
+      isLive: true,
+      staleWarning: null,
+      attribution: { text: 'Data provided by CoinGecko', url: 'https://www.coingecko.com/en/api' },
+    })
+    expect(hugePoolAssess.tier).toBe('THIN')
+  })
+
+  it('keeps NO_POOL when topPool is null even if totalReserveUsd is populated (tv §2.6)', () => {
+    const assess = assessPoolDepth('10', {
+      schemaVersion: '1.0',
+      network: 'mainnet-beta',
+      mint: 'SOL',
+      fiat: 'USD',
+      tokenFound: true,
+      symbol: 'SOL',
+      name: 'Solana',
+      decimals: 9,
+      priceUsd: '60',
+      priceFiat: '60',
+      fxRatePerUsd: '1',
+      topPool: null,
+      totalReserveUsd: '900000',
+      volume24hUsd: '1000000',
+      priceSourceTimestamp: '2026-12-06T05:00:00.000Z',
+      priceTimestampSource: 'coingecko_upstream',
+      dataSource: 'coingecko_public',
+      isLive: true,
+      staleWarning: null,
+      attribution: { text: 'Data provided by CoinGecko', url: 'https://www.coingecko.com/en/api' },
+    })
+    expect(assess.tier).toBe('NO_POOL')
+    expect(assess.impactBps).toBeNull()
   })
 })
 
@@ -237,6 +297,18 @@ describe('Envelope strict decode invariants (ts #2, #3)', () => {
         )
       ).status,
     ).toBe('UNPARSEABLE')
+
+    // Exact expiresAt and before signedAt -> VALID_EXPIRED (half-open [signedAt, expiresAt))
+    const validUri = await signIt({ ...base, tokenAmount: '9' })
+    expect((await verifySignedEnvelope(validUri, Date.parse(base.expiresAt))).status).toBe('VALID_EXPIRED')
+    expect((await verifySignedEnvelope(validUri, Date.parse(base.signedAt) - 1000)).status).toBe('VALID_EXPIRED')
+
+    // Tampering amount "9" produces valid positive "1" -> INVALID_SIGNATURE (never UNPARSEABLE "0")
+    const tampered9 = tamperEnvelopeOneDigit(validUri)
+    expect(tampered9).not.toBeNull()
+    expect((await verifySignedEnvelope(tampered9!, Date.parse('2026-12-06T05:01:00.000Z'))).status).toBe(
+      'INVALID_SIGNATURE',
+    )
   })
 })
 

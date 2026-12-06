@@ -32,6 +32,8 @@ export default function VerifyScreen() {
   const [diagnostic, setDiagnostic] = useState<DiagnosticRecord | null>(null)
   const [clipboardError, setClipboardError] = useState<string | null>(null)
 
+  const [verifiedUri, setVerifiedUri] = useState<string | null>(null)
+
   // Monotonic sequence guard prevents slow async verifications from overwriting newer results (ts #1).
   const verifySeqRef = useRef(0)
 
@@ -40,6 +42,9 @@ export default function VerifyScreen() {
     verifySeqRef.current = seq
     const trimmed = uri.trim()
     setInputUri(trimmed)
+    // Immediately clear previous verification result on any input switch so stale [VALID] never flashes (ts #1).
+    setResult(null)
+    setVerifiedUri(null)
     setClipboardError(null)
     if (preserveAsOriginal) {
       setOriginalUri(trimmed)
@@ -47,13 +52,13 @@ export default function VerifyScreen() {
     }
 
     if (!trimmed) {
-      setResult(null)
       return
     }
 
     const res = await verifySignedEnvelope(trimmed)
     if (verifySeqRef.current !== seq) return
     setResult(res)
+    setVerifiedUri(trimmed)
 
     const diag: DiagnosticRecord = {
       opId: `verify-${Date.now().toString(36)}`,
@@ -83,18 +88,22 @@ export default function VerifyScreen() {
     })
   }, [runOfflineVerify])
 
-  // Auto-recheck displayed VALID quote right after its expiry boundary passes (ts #1).
+  // Auto-recheck displayed VALID quote bound to its exact verifiedUri & absolute expiresAt timestamp (ts #1).
   useEffect(() => {
-    if (result?.status !== 'VALID' || result.remainingMs === null) return
-    const waitMs = Math.min(result.remainingMs + 250, 2_147_000_000)
+    if (result?.status !== 'VALID' || !result.payload || !verifiedUri) return
+    const targetUri = verifiedUri
+    const targetTampered = isTampered
+    const expiresMs = Date.parse(result.payload.expiresAt)
+    const remaining = Math.max(0, expiresMs - Date.now())
+    const waitMs = Math.min(remaining + 250, 2_147_000_000)
     const timer = setTimeout(
       () => {
-        void runOfflineVerify(inputUri, !isTampered)
+        void runOfflineVerify(targetUri, !targetTampered)
       },
       Math.max(250, waitMs),
     )
     return () => clearTimeout(timer)
-  }, [result, inputUri, isTampered, runOfflineVerify])
+  }, [result, verifiedUri, isTampered, runOfflineVerify])
 
   async function handlePasteAndVerify() {
     setClipboardError(null)
@@ -172,14 +181,20 @@ export default function VerifyScreen() {
               >
                 <Text className="text-xs font-bold text-white">Paste & Verify</Text>
               </Pressable>
-              {history.length > 0 ? (
-                <Pressable
-                  className="flex-1 items-center rounded-xl border border-neutral-300 bg-neutral-100 py-2.5 dark:border-neutral-700 dark:bg-neutral-800"
-                  onPress={() => void runOfflineVerify(history[0].uri, true)}
-                >
-                  <Text className="text-xs font-bold text-neutral-900 dark:text-neutral-100">Load Last Envelope</Text>
-                </Pressable>
-              ) : null}
+              {(() => {
+                const lastQuote = history.find((item) => item.payload.kind === 'rate_lock')
+                if (!lastQuote) return null
+                return (
+                  <Pressable
+                    className="flex-1 items-center rounded-xl border border-neutral-300 bg-neutral-100 py-2.5 dark:border-neutral-700 dark:bg-neutral-800"
+                    onPress={() => void runOfflineVerify(lastQuote.uri, true)}
+                  >
+                    <Text className="text-xs font-bold text-neutral-900 dark:text-neutral-100">
+                      Verify Last Signed Quote
+                    </Text>
+                  </Pressable>
+                )
+              })()}
             </View>
 
             <TextInput
@@ -192,6 +207,7 @@ export default function VerifyScreen() {
                 verifySeqRef.current += 1
                 setInputUri(val)
                 setOriginalUri(null)
+                setVerifiedUri(null)
                 setIsTampered(false)
                 setResult(null)
                 setClipboardError(null)
@@ -374,6 +390,9 @@ export default function VerifyScreen() {
                 </Pressable>
               ))
             )}
+
+            {/* Visible CoinGecko attribution whenever saved market envelopes are shown (tv §2.3) */}
+            {history.length > 0 ? <CoinGeckoAttribution /> : null}
           </View>
 
           <DiagnosticsCard diagnostic={diagnostic} />

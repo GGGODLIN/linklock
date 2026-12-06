@@ -168,8 +168,9 @@ export function evaluateMintAuthenticity(
 }
 
 export function assessPoolDepth(tokenAmount: string | null, quote: ProxyQuoteV1 | null): PoolDepthAssessment {
-  const reserveUsd = quote?.topPool?.reserveUsd ?? quote?.totalReserveUsd ?? null
-  const paymentUsd = tokenAmount && quote?.priceUsd ? multiplyDecimals(tokenAmount, quote.priceUsd, 4) : null
+  // Strictly use topPool.reserveUsd per spec §2.6 (do not substitute totalReserveUsd when topPool is absent).
+  const reserveUsd = quote?.topPool?.reserveUsd ?? null
+  const paymentUsd = tokenAmount && quote?.priceUsd ? multiplyDecimals(tokenAmount, quote.priceUsd, 12) : null
 
   if (!reserveUsd) {
     return {
@@ -181,14 +182,16 @@ export function assessPoolDepth(tokenAmount: string | null, quote: ProxyQuoteV1 
     }
   }
 
-  const impactBps = paymentUsd ? computePoolImpactBps(paymentUsd, reserveUsd) : null
+  const rawImpact = paymentUsd ? computePoolImpactBps(paymentUsd, reserveUsd) : null
+  const impactOverflow = rawImpact === 'OVERFLOW'
+  const impactBps = impactOverflow ? null : rawImpact
   const reserveScaled = parseDecimalToScaled(reserveUsd)
   const scale = 10n ** 12n
   const thinReserveThreshold = 50_000n * scale
   const deepReserveThreshold = 500_000n * scale
 
   const isThinByReserve = reserveScaled !== null && reserveScaled < thinReserveThreshold
-  const isThinByImpact = impactBps !== null && impactBps >= 200 // >= 2.00% of top pool
+  const isThinByImpact = impactOverflow || (impactBps !== null && impactBps >= 200) // >= 2.00% of top pool
 
   if (isThinByReserve || isThinByImpact) {
     return {
@@ -196,8 +199,9 @@ export function assessPoolDepth(tokenAmount: string | null, quote: ProxyQuoteV1 
       reserveUsd,
       paymentUsd,
       impactBps,
-      headline:
-        impactBps !== null
+      headline: impactOverflow
+        ? `Extreme Impact (>10,000,000% of ${formatCompactUsd(reserveUsd)} top pool)`
+        : impactBps !== null
           ? `Thin Pool (${formatCompactUsd(reserveUsd)} TVL · ${formatBpsAsPercent(impactBps).replace(/^\+/, '')} of top pool)`
           : `Thin Liquidity Pool (${formatCompactUsd(reserveUsd)} TVL)`,
     }

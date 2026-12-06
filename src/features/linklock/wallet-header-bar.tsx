@@ -10,14 +10,17 @@ import { ellipsify } from '@/features/wallet/util/ellipsify'
 
 const RPC_TIMEOUT_MS = 2500
 
-async function withTimeout<T>(promise: Promise<T>, fallback: T): Promise<T> {
+type RpcOutcome<T> = { ok: true; value: T } | { ok: false }
+
+async function withRpcTimeout<T>(promise: Promise<T>): Promise<RpcOutcome<T>> {
   try {
-    return await Promise.race([
+    const value = await Promise.race([
       promise,
-      new Promise<T>((resolve) => setTimeout(() => resolve(fallback), RPC_TIMEOUT_MS)),
+      new Promise<never>((_, reject) => setTimeout(() => reject(new Error('RPC_TIMEOUT')), RPC_TIMEOUT_MS)),
     ])
+    return { ok: true, value }
   } catch {
-    return fallback
+    return { ok: false }
   }
 }
 
@@ -29,6 +32,7 @@ export function WalletHeaderBar({ subtitle }: { subtitle: string }) {
     address: string
     skr: string | null
     hasSgt: boolean
+    rpcError: boolean
   } | null>(null)
 
   const currentSeeker = account && seekerState && seekerState.address === account.address ? seekerState : null
@@ -49,20 +53,22 @@ export function WalletHeaderBar({ subtitle }: { subtitle: string }) {
     }
   }
 
-  // Opt-in Solana RPC lookup (ts #9): wallet public key is never sent to public RPC unless user taps Check.
+  // Opt-in Solana RPC lookup (ts #9 + M4): distinguishes RPC failure/timeout from verified non-Seeker state.
   async function handleCheckSeekerIdentity() {
     if (!account) return
     setCheckingSeeker(true)
+    const targetAddr = account.address
     try {
-      const addr = account.address as Address
-      const [skr, hasSgt] = await Promise.all([
-        withTimeout(getPrimarySkrDomain(mainnetRpc, addr), null),
-        withTimeout(hasSeekerGenesisToken(mainnetRpc, addr), false),
+      const addr = targetAddr as Address
+      const [skrRes, sgtRes] = await Promise.all([
+        withRpcTimeout(getPrimarySkrDomain(mainnetRpc, addr)),
+        withRpcTimeout(hasSeekerGenesisToken(mainnetRpc, addr)),
       ])
       setSeekerState({
-        address: account.address,
-        skr: typeof skr === 'string' && skr.length > 0 ? skr : null,
-        hasSgt: Boolean(hasSgt),
+        address: targetAddr,
+        skr: skrRes.ok && typeof skrRes.value === 'string' && skrRes.value.length > 0 ? skrRes.value : null,
+        hasSgt: sgtRes.ok ? Boolean(sgtRes.value) : false,
+        rpcError: !sgtRes.ok,
       })
     } finally {
       setCheckingSeeker(false)
@@ -104,7 +110,7 @@ export function WalletHeaderBar({ subtitle }: { subtitle: string }) {
               {currentSeeker?.skr ?? ellipsify(account.address, 5)}
             </Text>
           </View>
-          {currentSeeker ? (
+          {currentSeeker && !currentSeeker.rpcError ? (
             <View
               className={`rounded-full px-2 py-0.5 ${
                 currentSeeker.hasSgt ? 'bg-emerald-500/15' : 'bg-neutral-200 dark:bg-neutral-800'
@@ -122,12 +128,26 @@ export function WalletHeaderBar({ subtitle }: { subtitle: string }) {
             </View>
           ) : (
             <Pressable
-              className="rounded-full border border-neutral-300 bg-neutral-100 px-2 py-0.5 dark:border-neutral-700 dark:bg-neutral-800"
+              className={`rounded-full border px-2 py-0.5 ${
+                currentSeeker?.rpcError
+                  ? 'border-amber-500/50 bg-amber-500/10'
+                  : 'border-neutral-300 bg-neutral-100 dark:border-neutral-700 dark:bg-neutral-800'
+              }`}
               disabled={checkingSeeker}
               onPress={() => void handleCheckSeekerIdentity()}
             >
-              <Text className="text-[11px] font-medium text-neutral-700 dark:text-neutral-300">
-                {checkingSeeker ? 'Checking RPC...' : 'Check .skr / SGT (RPC)'}
+              <Text
+                className={`text-[11px] font-medium ${
+                  currentSeeker?.rpcError
+                    ? 'text-amber-700 dark:text-amber-300'
+                    : 'text-neutral-700 dark:text-neutral-300'
+                }`}
+              >
+                {checkingSeeker
+                  ? 'Checking RPC...'
+                  : currentSeeker?.rpcError
+                    ? 'RPC Timeout — Retry .skr / SGT'
+                    : 'Check .skr / SGT (RPC)'}
               </Text>
             </Pressable>
           )}

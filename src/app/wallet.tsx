@@ -1,4 +1,5 @@
 import { useMobileWallet } from '@wallet-ui/react-native-kit'
+import { useRouter } from 'expo-router'
 import { useState } from 'react'
 import { Pressable, ScrollView, Text, View } from 'react-native'
 import { SafeAreaView } from 'react-native-safe-area-context'
@@ -10,6 +11,7 @@ import type { ProxyHealthResult } from '@/features/linklock/proxy-client'
 import { WalletHeaderBar } from '@/features/linklock/wallet-header-bar'
 
 export default function WalletScreen() {
+  const router = useRouter()
   const { account } = useMobileWallet()
   const [health, setHealth] = useState<ProxyHealthResult | null>(null)
   const [checking, setChecking] = useState(false)
@@ -32,6 +34,14 @@ export default function WalletScreen() {
               Solana Cluster & Connected Account
             </Text>
             <AppClusterSwitcher />
+            <Pressable
+              className="items-center rounded-xl border border-neutral-300 bg-neutral-100 py-2 dark:border-neutral-700 dark:bg-neutral-800"
+              onPress={() => router.navigate('/settings/cluster')}
+            >
+              <Text className="text-xs font-semibold text-neutral-900 dark:text-neutral-100">
+                Configure Cluster & Mainnet RPC
+              </Text>
+            </Pressable>
 
             {account ? (
               <View className="gap-1 rounded-xl bg-neutral-50 p-3 dark:bg-neutral-950">
