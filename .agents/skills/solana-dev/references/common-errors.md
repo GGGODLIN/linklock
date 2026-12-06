@@ -147,7 +147,7 @@ Error: IDL build failed
 ```
 or
 ```
-BPF SDK: /home/user/.local/share/solana/install/releases/2.1.7/solana-release/bin/sdk/sbf
+BPF SDK: ~/.local/share/solana/install/releases/2.1.7/solana-release/bin/sdk/sbf
 Error: Function _ZN5anchor...
 ```
 

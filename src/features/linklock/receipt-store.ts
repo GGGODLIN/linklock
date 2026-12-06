@@ -12,7 +12,7 @@ function loadInitialEnvelopes(): SignedEnvelopeRecord[] {
   try {
     const raw = mmkv.getString(STORAGE_KEY)
     if (!raw) return []
-    const parsed = JSON.parse(raw)
+    const parsed: unknown = JSON.parse(raw)
     return Array.isArray(parsed) ? (parsed as SignedEnvelopeRecord[]) : []
   } catch {
     return []
