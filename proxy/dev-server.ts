@@ -23,7 +23,7 @@ function sendJson(res: http.ServerResponse, status: number, payload: unknown) {
   res.end(JSON.stringify(payload))
 }
 
-const server = http.createServer(async (req, res) => {
+async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
   if (req.method === 'OPTIONS') {
     res.writeHead(204, {
       'Access-Control-Allow-Origin': '*',
@@ -84,6 +84,13 @@ const server = http.createServer(async (req, res) => {
   }
 
   sendJson(res, 404, { error: 'Not found', code: 'NOT_FOUND' })
+}
+
+const server = http.createServer((req, res) => {
+  void handleRequest(req, res).catch((err: unknown) => {
+    const message = err instanceof Error ? err.message : 'Internal server error'
+    sendJson(res, 500, { error: message, code: 'INTERNAL_ERROR' })
+  })
 })
 
 server.listen(PORT, '127.0.0.1', () => {
