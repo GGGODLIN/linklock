@@ -1,13 +1,70 @@
 import { describe, expect, it } from 'vitest'
-import { checkRateLimit, isValidFiatParam, isValidMintParam } from '../../../proxy/lib/coingecko'
-import { normalizeIncomingLinkLockPath } from '../solanaPay'
+import { checkRateLimit, isValidFiatParam, isValidMintParam, parseQuoteQueryParams } from '../../../proxy/lib/coingecko'
+import { validateProxyQuoteResponse } from '../../features/linklock/proxy-client'
+import {
+  computeFiatDriftBps,
+  computePoolImpactBps,
+  divideDecimals,
+  evaluateMintAuthenticity,
+  formatBpsAsPercent,
+  normalizeIncomingLinkLockPath,
+  parseDecimalToScaled,
+  parseSolanaPayUri,
+  scaledToDecimal,
+  serializeCanonicalPayload,
+  encodeSignedEnvelopeUri,
+  verifySignedEnvelope,
+  encodeBase58,
+  utf8ToBytes,
+} from '../index'
+import type { ProxyQuoteV1, RateLockQuotePayloadV1 } from '../types'
 
-describe('Proxy parameter validation & rate limiting (Seat 2 & Seat 7)', () => {
-  it('accepts SOL and valid Solana Base58 mints while rejecting invalid strings', () => {
+async function makeKeyPair(): Promise<{
+  pub: string
+  sign: (bytes: Uint8Array) => Promise<Uint8Array>
+}> {
+  const kp = (await globalThis.crypto.subtle.generateKey({ name: 'Ed25519' }, true, [
+    'sign',
+    'verify',
+  ])) as CryptoKeyPair
+  const raw = new Uint8Array(await globalThis.crypto.subtle.exportKey('raw', kp.publicKey))
+  return {
+    pub: encodeBase58(raw),
+    sign: async (bytes: Uint8Array) =>
+      new Uint8Array(await globalThis.crypto.subtle.sign({ name: 'Ed25519' }, kp.privateKey, bytes as BufferSource)),
+  }
+}
+
+describe('Proxy parameter validation, duplicate rejection, 32-byte mint check & rate limiting', () => {
+  it('accepts SOL and valid 32-byte Base58 mints while rejecting 33-byte fake strings', () => {
     expect(isValidMintParam('SOL')).toBe(true)
     expect(isValidMintParam('EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v')).toBe(true)
     expect(isValidMintParam('bad-mint')).toBe(false)
+    expect(isValidMintParam('1'.repeat(33))).toBe(false) // 33 zero bytes -> must fail!
     expect(isValidMintParam('0OIl11111111111111111111111111111111')).toBe(false)
+  })
+
+  it('rejects unexpected PII params and duplicate mint/fiat params consistently', () => {
+    const pii = parseQuoteQueryParams([
+      ['mint', 'SOL'],
+      ['fiat', 'USD'],
+      ['recipient', 'vines1vzrYbzLMRdu58ou5XTby4qAqVRLmqo36NKPTg'],
+    ])
+    expect(pii.ok).toBe(false)
+    if (!pii.ok) expect(pii.code).toBe('DISALLOWED_QUERY_PARAM')
+
+    const dup = parseQuoteQueryParams([
+      ['mint', 'SOL'],
+      ['mint', 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v'],
+    ])
+    expect(dup.ok).toBe(false)
+    if (!dup.ok) expect(dup.code).toBe('DUPLICATE_QUERY_PARAM')
+
+    const ok = parseQuoteQueryParams([
+      ['mint', 'SOL'],
+      ['fiat', 'twd'],
+    ])
+    expect(ok).toEqual({ ok: true, mint: 'SOL', fiat: 'TWD' })
   })
 
   it('accepts only supported fiat currencies', () => {
@@ -25,8 +82,161 @@ describe('Proxy parameter validation & rate limiting (Seat 2 & Seat 7)', () => {
       expect(checkRateLimit(testIp, baseTime + i)).toBe(true)
     }
     expect(checkRateLimit(testIp, baseTime + 50)).toBe(false)
-    // After 60s window expires, requests succeed again.
     expect(checkRateLimit(testIp, baseTime + 61_000)).toBe(true)
+  })
+})
+
+describe('Mobile proxy client strict response validation (ts #8)', () => {
+  const validQuote: ProxyQuoteV1 = {
+    schemaVersion: '1.0',
+    network: 'mainnet-beta',
+    mint: 'SOL',
+    fiat: 'TWD',
+    tokenFound: true,
+    symbol: 'SOL',
+    name: 'Solana',
+    decimals: 9,
+    priceUsd: '58.91',
+    priceFiat: '1937',
+    fxRatePerUsd: '32.88',
+    topPool: null,
+    totalReserveUsd: null,
+    volume24hUsd: null,
+    priceSourceTimestamp: '2026-12-06T05:00:00.000Z',
+    priceTimestampSource: 'coingecko_upstream',
+    dataSource: 'coingecko_public',
+    isLive: true,
+    staleWarning: null,
+    attribution: { text: 'Data provided by CoinGecko', url: 'https://www.coingecko.com/en/api' },
+  }
+
+  it('accepts valid matching quote and rejects mint/fiat mismatch or fake live fallback', () => {
+    expect(validateProxyQuoteResponse(validQuote, 'SOL', 'TWD').ok).toBe(true)
+    expect(validateProxyQuoteResponse(validQuote, 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v', 'TWD').ok).toBe(false)
+    expect(validateProxyQuoteResponse(validQuote, 'SOL', 'USD').ok).toBe(false)
+    expect(
+      validateProxyQuoteResponse({ ...validQuote, dataSource: 'fallback_snapshot', isLive: true }, 'SOL', 'TWD').ok,
+    ).toBe(false)
+    expect(validateProxyQuoteResponse({ ...validQuote, isLive: undefined }, 'SOL', 'TWD').ok).toBe(false)
+  })
+})
+
+describe('Solana Pay spec edge cases & canonical conflict detection (ts #6, #12, tv §2.5)', () => {
+  it('rejects scientific notation, excess SOL decimals, duplicate params, and invalid references', () => {
+    expect(parseSolanaPayUri('solana:vines1vzrYbzLMRdu58ou5XTby4qAqVRLmqo36NKPTg?amount=1e-2').ok).toBe(false)
+    expect(parseSolanaPayUri('solana:vines1vzrYbzLMRdu58ou5XTby4qAqVRLmqo36NKPTg?amount=0.1234567891').ok).toBe(false)
+    expect(parseSolanaPayUri('solana:vines1vzrYbzLMRdu58ou5XTby4qAqVRLmqo36NKPTg?amount=1&amount=2').ok).toBe(false)
+    expect(parseSolanaPayUri('solana:vines1vzrYbzLMRdu58ou5XTby4qAqVRLmqo36NKPTg?amount=1&reference=badref').ok).toBe(
+      false,
+    )
+    // Spec allows amount=0 as valid parse (signing UI still requires > 0)
+    expect(parseSolanaPayUri('solana:vines1vzrYbzLMRdu58ou5XTby4qAqVRLmqo36NKPTg?amount=0').ok).toBe(true)
+  })
+
+  it('rejects u64 base-unit overflow on SOL amount', () => {
+    // 20_000_000_000 SOL * 10^9 > u64 max (18.446e18)
+    expect(parseSolanaPayUri('solana:vines1vzrYbzLMRdu58ou5XTby4qAqVRLmqo36NKPTg?amount=20000000000').ok).toBe(false)
+  })
+
+  it('catches canonical USDC mint with conflicting JUP label as SPOOF_MISMATCH', () => {
+    const usdcClaimingJup = parseSolanaPayUri(
+      'solana:vines1vzrYbzLMRdu58ou5XTby4qAqVRLmqo36NKPTg?amount=50&spl-token=EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v&label=JUP',
+    )
+    expect(usdcClaimingJup.ok).toBe(true)
+    if (usdcClaimingJup.ok) {
+      expect(evaluateMintAuthenticity(usdcClaimingJup.value, null).verdict).toBe('SPOOF_MISMATCH')
+    }
+  })
+
+  it('catches canonical JUP mint disguised with USDC label and fake SPL mint claiming SOL', () => {
+    const jupClaimingUsdc = parseSolanaPayUri(
+      'solana:vines1vzrYbzLMRdu58ou5XTby4qAqVRLmqo36NKPTg?amount=100&spl-token=JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN&label=USDC%20Invoice',
+    )
+    expect(jupClaimingUsdc.ok).toBe(true)
+    if (jupClaimingUsdc.ok) {
+      expect(evaluateMintAuthenticity(jupClaimingUsdc.value, null).verdict).toBe('SPOOF_MISMATCH')
+    }
+
+    const fakeSplClaimingSol = parseSolanaPayUri(
+      'solana:vines1vzrYbzLMRdu58ou5XTby4qAqVRLmqo36NKPTg?amount=2&spl-token=FakeUSDCMint1111111111111111111111111111111&label=SOL%20Transfer',
+    )
+    expect(fakeSplClaimingSol.ok).toBe(true)
+    if (fakeSplClaimingSol.ok) {
+      expect(evaluateMintAuthenticity(fakeSplClaimingSol.value, null).verdict).toBe('SPOOF_MISMATCH')
+    }
+  })
+})
+
+describe('Signed money rounding & overflow bounds (ts #16, tv §2.6)', () => {
+  it('handles negative floor and negative/negative 12-decimal ceil accurately', () => {
+    const negOneHalf = parseDecimalToScaled('-1.5')!
+    expect(scaledToDecimal(negOneHalf, 0, 'floor')).toBe('-2')
+    expect(scaledToDecimal(negOneHalf, 0, 'ceil')).toBe('-1')
+    expect(divideDecimals('-1', '-3', 12, 'ceil')).toBe('0.333333333334')
+  })
+
+  it('returns null instead of Infinity/NaN for extreme basis-point ratios', () => {
+    expect(computeFiatDriftBps('999999999999', '0.000001')).toBeNull()
+    expect(computePoolImpactBps('999999999999', '0.000001')).toBeNull()
+    expect(formatBpsAsPercent(Number.POSITIVE_INFINITY)).toBe('Out of range')
+  })
+})
+
+describe('Envelope strict decode invariants (ts #2, #3)', () => {
+  it('rejects rate_lock with signer !== recipient, zero/negative amounts, or expiresAt <= signedAt', async () => {
+    const k1 = await makeKeyPair()
+    const k2 = await makeKeyPair()
+    const base: RateLockQuotePayloadV1 = {
+      schema: 'linklock:v1',
+      kind: 'rate_lock',
+      signerRole: 'PAYEE_SELF_ATTESTED',
+      network: 'devnet',
+      isDemo: true,
+      signer: k1.pub,
+      recipient: k1.pub,
+      mint: 'SOL',
+      symbol: 'SOL',
+      tokenAmount: '0.5',
+      fiatCurrency: 'USD',
+      fiatAmount: '30',
+      unitPriceFiat: '60',
+      refundRule: 'FIXED_TOKEN',
+      note: null,
+      priceSourceTimestamp: '2026-12-06T05:00:00.000Z',
+      signedAt: '2026-12-06T05:00:00.000Z',
+      expiresAt: '2026-12-06T05:15:00.000Z',
+    }
+
+    const signIt = async (p: RateLockQuotePayloadV1) => {
+      const msg = serializeCanonicalPayload(p)
+      const sig = await k1.sign(utf8ToBytes(msg))
+      return encodeSignedEnvelopeUri(msg, sig)
+    }
+
+    // Mismatched signer vs recipient -> UNPARSEABLE
+    expect(
+      (await verifySignedEnvelope(await signIt({ ...base, recipient: k2.pub }), Date.parse('2026-12-06T05:01:00.000Z')))
+        .status,
+    ).toBe('UNPARSEABLE')
+    // Zero tokenAmount -> UNPARSEABLE
+    expect(
+      (await verifySignedEnvelope(await signIt({ ...base, tokenAmount: '0' }), Date.parse('2026-12-06T05:01:00.000Z')))
+        .status,
+    ).toBe('UNPARSEABLE')
+    // Negative fiatAmount -> UNPARSEABLE
+    expect(
+      (await verifySignedEnvelope(await signIt({ ...base, fiatAmount: '-10' }), Date.parse('2026-12-06T05:01:00.000Z')))
+        .status,
+    ).toBe('UNPARSEABLE')
+    // expiresAt <= signedAt -> UNPARSEABLE
+    expect(
+      (
+        await verifySignedEnvelope(
+          await signIt({ ...base, expiresAt: base.signedAt }),
+          Date.parse('2026-12-06T05:01:00.000Z'),
+        )
+      ).status,
+    ).toBe('UNPARSEABLE')
   })
 })
 

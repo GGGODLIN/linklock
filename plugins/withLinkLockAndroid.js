@@ -1,6 +1,11 @@
 const fs = require('node:fs')
 const path = require('node:path')
-const { withAppBuildGradle, withGradleProperties, withAndroidManifest, withDangerousMod } = require('expo/config-plugins')
+const {
+  withAppBuildGradle,
+  withGradleProperties,
+  withAndroidManifest,
+  withDangerousMod,
+} = require('expo/config-plugins')
 
 const SIGNING_MARKER = '// LinkLock external release signing (keystore stays outside repo)'
 
@@ -32,7 +37,21 @@ def linklockSigningFile = file(linklockSigningPath)
 if (linklockSigningFile.exists()) {
     linklockSigningFile.withInputStream { linklockSigningProps.load(it) }
 }
-def hasLinklockReleaseSigning = linklockSigningProps.getProperty("LINKLOCK_STORE_FILE") != null && file(linklockSigningProps.getProperty("LINKLOCK_STORE_FILE")).exists()
+def hasLinklockReleaseSigning =
+    linklockSigningProps.getProperty("LINKLOCK_STORE_FILE") != null &&
+    file(linklockSigningProps.getProperty("LINKLOCK_STORE_FILE")).exists() &&
+    linklockSigningProps.getProperty("LINKLOCK_STORE_PASSWORD") != null &&
+    linklockSigningProps.getProperty("LINKLOCK_KEY_ALIAS") != null &&
+    linklockSigningProps.getProperty("LINKLOCK_KEY_PASSWORD") != null
+
+gradle.taskGraph.whenReady { taskGraph ->
+    def buildingRelease = taskGraph.allTasks.any { t ->
+        t.name.toLowerCase().contains("release") && (t.name.startsWith("assemble") || t.name.startsWith("bundle") || t.name.startsWith("package"))
+    }
+    if (buildingRelease && !hasLinklockReleaseSigning) {
+        throw new GradleException("LinkLock Release build refused: external release signing properties missing or invalid at " + linklockSigningPath + ". Never ship a debug-signed Release APK.")
+    }
+}
 `
 
     contents = contents.replace('android {', `${signingLoaderBlock}\nandroid {`)

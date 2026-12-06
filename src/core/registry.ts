@@ -1,4 +1,10 @@
-import { computePoolImpactBps, formatBpsAsPercent, formatCompactUsd, multiplyDecimals, parseDecimalToScaled } from './money'
+import {
+  computePoolImpactBps,
+  formatBpsAsPercent,
+  formatCompactUsd,
+  multiplyDecimals,
+  parseDecimalToScaled,
+} from './money'
 import type {
   CanonicalMintEntry,
   MintAuthenticityResult,
@@ -86,33 +92,34 @@ export function findCanonicalBySymbol(symbol: string): CanonicalMintEntry | null
   return BY_SYMBOL_UPPER.get(symbol.trim().toUpperCase()) ?? null
 }
 
-function detectClaimedCanonicalSymbol(parsed: ParsedSolanaPayUri, quote: ProxyQuoteV1 | null): CanonicalMintEntry | null {
+function detectClaimedCanonicalSymbols(parsed: ParsedSolanaPayUri, quote: ProxyQuoteV1 | null): CanonicalMintEntry[] {
+  const found = new Map<string, CanonicalMintEntry>()
+
   if (quote?.symbol) {
     const byQuoteSym = findCanonicalBySymbol(quote.symbol)
-    if (byQuoteSym) return byQuoteSym
+    if (byQuoteSym) found.set(byQuoteSym.mint, byQuoteSym)
   }
 
   const combinedText = [parsed.label ?? '', parsed.message ?? '', parsed.memo ?? ''].join(' ')
-  if (!combinedText.trim()) return null
-
-  // Match whole-word uppercase/mixed canonical ticker symbols claimed by the payment link metadata.
-  for (const entry of CANONICAL_MAINNET_MINTS) {
-    if (entry.symbol === 'SOL') continue
-    const escaped = entry.symbol.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-    const re = new RegExp(`\\b${escaped}\\b`, 'i')
-    if (re.test(combinedText)) {
-      return entry
+  if (combinedText.trim()) {
+    for (const entry of CANONICAL_MAINNET_MINTS) {
+      const escaped = entry.symbol.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+      const re = new RegExp(`\\b${escaped}\\b`, 'i')
+      if (re.test(combinedText)) {
+        found.set(entry.mint, entry)
+      }
     }
   }
-  return null
+
+  return Array.from(found.values())
 }
 
 /**
- * Honest 3-state mint authenticity check (Seat 7 guardrail):
- * - MATCHES_CANONICAL: mint exactly matches our local mainnet-beta canonical registry
- * - SPOOF_MISMATCH: payment metadata or upstream ticker claims a canonical symbol (e.g. USDC),
- *   but the actual spl-token mint does NOT match the canonical mint
- * - UNVERIFIED_LONG_TAIL: valid SPL mint not in the canonical registry and not impersonating one
+ * Honest 3-state mint authenticity check (Seat 7 + ts #12 + tv §2.5):
+ * - Checks claimed canonical symbols BEFORE returning green MATCHES_CANONICAL so even a
+ *   canonical mint (e.g. JUP) disguised with a conflicting label ("USDC") triggers SPOOF_MISMATCH.
+ * - Catches fake SPL mints claiming "SOL" as well as any other canonical ticker.
+ * - Keeps unknown long-tail mints that do not impersonate canonical symbols as UNVERIFIED_LONG_TAIL.
  */
 export function evaluateMintAuthenticity(
   parsed: ParsedSolanaPayUri,
@@ -120,6 +127,21 @@ export function evaluateMintAuthenticity(
 ): MintAuthenticityResult {
   const actualMint = parsed.splToken ?? 'SOL'
   const canonicalHit = findCanonicalByMint(actualMint)
+  const claimedEntries = detectClaimedCanonicalSymbols(parsed, quote)
+  const conflictingClaim = claimedEntries.find((entry) => entry.mint !== actualMint) ?? null
+
+  if (conflictingClaim) {
+    const actualDesc = canonicalHit
+      ? `canonical ${canonicalHit.symbol} (${actualMint === 'SOL' ? 'Native SOL' : `${actualMint.slice(0, 6)}...${actualMint.slice(-6)}`})`
+      : `spl-token mint ${actualMint.slice(0, 6)}...${actualMint.slice(-6)}`
+    return {
+      verdict: 'SPOOF_MISMATCH',
+      claimedSymbol: conflictingClaim.symbol,
+      canonicalEntry: canonicalHit,
+      headline: `SPOOF ALERT: Claims "${conflictingClaim.symbol}" — Wrong Mint!`,
+      detail: `Link or ticker claims ${conflictingClaim.symbol}, but the actual asset is ${actualDesc} instead of canonical ${conflictingClaim.symbol} (${conflictingClaim.mint === 'SOL' ? 'Native SOL' : `${conflictingClaim.mint.slice(0, 6)}...${conflictingClaim.mint.slice(-6)}`}). Do NOT sign blindly.`,
+    }
+  }
 
   if (canonicalHit) {
     return {
@@ -134,35 +156,20 @@ export function evaluateMintAuthenticity(
     }
   }
 
-  const claimed = detectClaimedCanonicalSymbol(parsed, quote)
-  if (claimed && claimed.mint !== actualMint) {
-    return {
-      verdict: 'SPOOF_MISMATCH',
-      claimedSymbol: claimed.symbol,
-      canonicalEntry: claimed,
-      headline: `SPOOF ALERT: Claims "${claimed.symbol}" — Wrong Mint!`,
-      detail: `Link or ticker claims ${claimed.symbol}, but spl-token mint does not match canonical ${claimed.symbol} (${claimed.mint.slice(0, 6)}...${claimed.mint.slice(-6)}). Do NOT sign blindly.`,
-    }
-  }
-
   return {
     verdict: 'UNVERIFIED_LONG_TAIL',
     claimedSymbol: quote?.symbol ?? null,
     canonicalEntry: null,
     headline: 'Unverified Long-Tail SPL Mint',
     detail: quote?.tokenFound
-      ? `Mint is not in the core canonical registry (${quote.symbol ?? 'unknown symbol'}). Verify the full mint address and pool depth below before paying.`
+      ? `Mint is not in the core canonical registry (${quote.symbol ?? 'unknown symbol'}). Token decimals & identity are unverified — check full mint address and pool depth below before paying.`
       : 'Mint is not in the core canonical registry and has no indexed Solana DEX pool on CoinGecko/GeckoTerminal.',
   }
 }
 
-export function assessPoolDepth(
-  tokenAmount: string | null,
-  quote: ProxyQuoteV1 | null,
-): PoolDepthAssessment {
+export function assessPoolDepth(tokenAmount: string | null, quote: ProxyQuoteV1 | null): PoolDepthAssessment {
   const reserveUsd = quote?.topPool?.reserveUsd ?? quote?.totalReserveUsd ?? null
-  const paymentUsd =
-    tokenAmount && quote?.priceUsd ? multiplyDecimals(tokenAmount, quote.priceUsd, 4) : null
+  const paymentUsd = tokenAmount && quote?.priceUsd ? multiplyDecimals(tokenAmount, quote.priceUsd, 4) : null
 
   if (!reserveUsd) {
     return {

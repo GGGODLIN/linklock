@@ -2,7 +2,7 @@ export type SupportedFiat = 'USD' | 'TWD' | 'EUR' | 'JPY' | 'SGD'
 
 export const SUPPORTED_FIATS: readonly SupportedFiat[] = ['USD', 'TWD', 'EUR', 'JPY', 'SGD'] as const
 
-export type SolanaNetwork = 'mainnet-beta' | 'devnet'
+export type SolanaNetwork = 'mainnet-beta' | 'devnet' | 'testnet'
 
 export type CanonicalVerdictCode = 'MATCHES_CANONICAL' | 'SPOOF_MISMATCH' | 'UNVERIFIED_LONG_TAIL'
 
@@ -45,13 +45,9 @@ export interface ProxyQuoteV1 {
   topPool: TopPoolSummary | null
   totalReserveUsd: string | null
   volume24hUsd: string | null
-  priceSourceTimestamp: string
-  dataSource:
-    | 'coingecko_pro'
-    | 'coingecko_demo'
-    | 'coingecko_public'
-    | 'geckoterminal_coingecko'
-    | 'fallback_snapshot'
+  priceSourceTimestamp: string | null
+  priceTimestampSource: 'coingecko_upstream' | 'geckoterminal_spot_fetch' | 'fallback_snapshot' | 'unavailable'
+  dataSource: 'coingecko_pro' | 'coingecko_demo' | 'coingecko_public' | 'geckoterminal_coingecko' | 'fallback_snapshot'
   isLive: boolean
   staleWarning: string | null
   attribution: {
@@ -141,12 +137,7 @@ export interface SignedEnvelopeRecord {
 }
 
 export type VerifyStatus =
-  | 'VALID'
-  | 'VALID_EXPIRED'
-  | 'INVALID_SIGNATURE'
-  | 'UNSUPPORTED_VERSION'
-  | 'UNPARSEABLE'
-  | 'VERIFIER_ERROR'
+  'VALID' | 'VALID_EXPIRED' | 'INVALID_SIGNATURE' | 'UNSUPPORTED_VERSION' | 'UNPARSEABLE' | 'VERIFIER_ERROR'
 
 export interface VerifyEnvelopeResult {
   status: VerifyStatus

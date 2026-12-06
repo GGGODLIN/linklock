@@ -2,12 +2,19 @@ export type SupportedFiat = 'USD' | 'TWD' | 'EUR' | 'JPY' | 'SGD'
 
 export const SUPPORTED_FIATS: readonly SupportedFiat[] = ['USD', 'TWD', 'EUR', 'JPY', 'SGD'] as const
 
-const BASE58_MINT_RE = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/
-const UPSTREAM_TIMEOUT_MS = 3500
+const BASE58_ALPHABET = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz'
+const BASE58_MAP = new Int16Array(128).fill(-1)
+for (let i = 0; i < BASE58_ALPHABET.length; i += 1) {
+  BASE58_MAP[BASE58_ALPHABET.charCodeAt(i)] = i
+}
+
+const UPSTREAM_TIMEOUT_MS = 3200
 const QUOTE_CACHE_TTL_MS = 25_000
 const FX_CACHE_TTL_MS = 60_000
+const MAX_CACHE_ENTRIES = 200
 const IP_WINDOW_MS = 60_000
 const IP_MAX_REQUESTS = 40
+const ALLOWED_QUOTE_PARAMS = new Set(['mint', 'fiat'])
 
 export interface TopPoolSummary {
   address: string
@@ -32,13 +39,9 @@ export interface ProxyQuoteV1 {
   topPool: TopPoolSummary | null
   totalReserveUsd: string | null
   volume24hUsd: string | null
-  priceSourceTimestamp: string
-  dataSource:
-    | 'coingecko_pro'
-    | 'coingecko_demo'
-    | 'coingecko_public'
-    | 'geckoterminal_coingecko'
-    | 'fallback_snapshot'
+  priceSourceTimestamp: string | null
+  priceTimestampSource: 'coingecko_upstream' | 'geckoterminal_spot_fetch' | 'fallback_snapshot' | 'unavailable'
+  dataSource: 'coingecko_pro' | 'coingecko_demo' | 'coingecko_public' | 'geckoterminal_coingecko' | 'fallback_snapshot'
   isLive: boolean
   staleWarning: string | null
   attribution: {
@@ -63,7 +66,8 @@ interface FxSnapshot {
   solUsd: string
   solByFiat: Record<SupportedFiat, string>
   solVolume24hUsd: string | null
-  timestamp: string
+  timestamp: string | null
+  timestampSource: 'coingecko_upstream' | 'fallback_snapshot' | 'unavailable'
   source: 'coingecko_pro' | 'coingecko_demo' | 'coingecko_public' | 'fallback_snapshot'
   isLive: boolean
 }
@@ -139,6 +143,38 @@ const FALLBACK_TOKENS: Record<string, FallbackTokenInfo> = {
   },
 }
 
+function decodeBase58(input: string): Uint8Array | null {
+  if (!input || input.length > 64) return null
+  let zeros = 0
+  while (zeros < input.length && input[zeros] === '1') {
+    zeros += 1
+  }
+  const size = Math.floor(((input.length - zeros) * 733) / 1000) + 1
+  const b256 = new Uint8Array(size)
+  let length = 0
+  for (let i = zeros; i < input.length; i += 1) {
+    const code = input.charCodeAt(i)
+    if (code >= 128) return null
+    let carry = BASE58_MAP[code]
+    if (carry === -1) return null
+    let j = 0
+    for (let k = size - 1; (carry !== 0 || j < length) && k >= 0; k -= 1, j += 1) {
+      carry += 58 * b256[k]
+      b256[k] = carry % 256
+      carry = Math.floor(carry / 256)
+    }
+    length = j
+  }
+  let it = size - length
+  while (it < size && b256[it] === 0) it += 1
+  const out = new Uint8Array(zeros + (size - it))
+  let idx = zeros
+  while (it < size) {
+    out[idx++] = b256[it++]
+  }
+  return out
+}
+
 export function getUpstreamMode(): 'coingecko_pro' | 'coingecko_demo' | 'geckoterminal_keyless' {
   const key = process.env.COINGECKO_API_KEY?.trim()
   if (!key) return 'geckoterminal_keyless'
@@ -147,11 +183,82 @@ export function getUpstreamMode(): 'coingecko_pro' | 'coingecko_demo' | 'geckote
 }
 
 export function isValidMintParam(mint: string): boolean {
-  return mint === 'SOL' || BASE58_MINT_RE.test(mint)
+  if (mint === 'SOL') return true
+  const decoded = decodeBase58(mint)
+  return decoded !== null && decoded.length === 32
 }
 
 export function isValidFiatParam(fiat: string): fiat is SupportedFiat {
   return (SUPPORTED_FIATS as readonly string[]).includes(fiat)
+}
+
+export type ParsedQuoteQueryResult =
+  { ok: true; mint: string; fiat: SupportedFiat } | { ok: false; status: 400; code: string; error: string }
+
+/**
+ * Shared strict query parser used by BOTH Vercel serverless handler and local dev-server.
+ * Rejects any unexpected parameter AND rejects duplicate mint/fiat parameters (Seat 7 + ts #15).
+ */
+export function parseQuoteQueryParams(entries: Iterable<[string, string]>): ParsedQuoteQueryResult {
+  const seen = new Map<string, string>()
+
+  for (const [key, rawVal] of entries) {
+    if (!ALLOWED_QUOTE_PARAMS.has(key)) {
+      return {
+        ok: false,
+        status: 400,
+        code: 'DISALLOWED_QUERY_PARAM',
+        error: `Unexpected query parameter "${key}". Only "mint" and "fiat" are accepted.`,
+      }
+    }
+    if (seen.has(key)) {
+      return {
+        ok: false,
+        status: 400,
+        code: 'DUPLICATE_QUERY_PARAM',
+        error: `Duplicate "${key}" query parameter is not allowed.`,
+      }
+    }
+    seen.set(key, rawVal.trim())
+  }
+
+  const mintRaw = seen.get('mint') ?? 'SOL'
+  const fiatRaw = (seen.get('fiat') ?? 'USD').toUpperCase()
+
+  if (!isValidMintParam(mintRaw)) {
+    return {
+      ok: false,
+      status: 400,
+      code: 'INVALID_MINT',
+      error: 'Invalid "mint" parameter. Expected "SOL" or a valid 32-byte Solana Base58 mint address.',
+    }
+  }
+
+  if (!isValidFiatParam(fiatRaw)) {
+    return {
+      ok: false,
+      status: 400,
+      code: 'INVALID_FIAT',
+      error: 'Invalid "fiat" parameter. Supported values: USD, TWD, EUR, JPY, SGD.',
+    }
+  }
+
+  return { ok: true, mint: mintRaw, fiat: fiatRaw }
+}
+
+function setBoundedCache(key: string, value: ProxyQuoteV1, nowMs = Date.now()): void {
+  // Evict expired entries first so long-tail queries cannot leak memory.
+  for (const [k, entry] of quoteCache.entries()) {
+    if (entry.expiresAt <= nowMs) {
+      quoteCache.delete(k)
+    }
+  }
+  while (quoteCache.size >= MAX_CACHE_ENTRIES) {
+    const oldest = quoteCache.keys().next().value
+    if (!oldest) break
+    quoteCache.delete(oldest)
+  }
+  quoteCache.set(key, { value, expiresAt: nowMs + QUOTE_CACHE_TTL_MS })
 }
 
 export function checkRateLimit(clientKey: string, nowMs = Date.now()): boolean {
@@ -163,7 +270,6 @@ export function checkRateLimit(clientKey: string, nowMs = Date.now()): boolean {
   }
   hits.push(nowMs)
   ipHits.set(clientKey, hits)
-  // Keep map bounded in warm serverless instances.
   if (ipHits.size > 500) {
     const oldestKey = ipHits.keys().next().value
     if (oldestKey) ipHits.delete(oldestKey)
@@ -244,7 +350,10 @@ function divideDecimalStrings(numerator: string, denominator: string, precision 
   return frac ? `${whole}.${frac}` : whole
 }
 
-async function fetchJsonWithTimeout(url: string, headers: Record<string, string>): Promise<{ status: number; data: unknown }> {
+async function fetchJsonWithTimeout(
+  url: string,
+  headers: Record<string, string>,
+): Promise<{ status: number; data: unknown }> {
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), UPSTREAM_TIMEOUT_MS)
   try {
@@ -269,7 +378,11 @@ async function fetchJsonWithTimeout(url: string, headers: Record<string, string>
   }
 }
 
-function buildCoinGeckoHeaders(): { baseUrl: string; headers: Record<string, string>; source: 'coingecko_pro' | 'coingecko_demo' | 'coingecko_public' } {
+function buildCoinGeckoHeaders(): {
+  baseUrl: string
+  headers: Record<string, string>
+  source: 'coingecko_pro' | 'coingecko_demo' | 'coingecko_public'
+} {
   const key = process.env.COINGECKO_API_KEY?.trim()
   const mode = getUpstreamMode()
   if (key && mode === 'coingecko_pro') {
@@ -328,10 +441,8 @@ async function fetchFxSnapshot(): Promise<FxSnapshot> {
             return divideDecimalStrings(solFiat, solUsd, 6) ?? FALLBACK_FX_RATES[fiatKey.toUpperCase() as SupportedFiat]
           }
 
-          const lastUpdated =
-            typeof sol?.last_updated_at === 'number' && Number.isFinite(sol.last_updated_at)
-              ? new Date(sol.last_updated_at * 1000).toISOString()
-              : new Date().toISOString()
+          const hasUpstreamTs =
+            typeof sol?.last_updated_at === 'number' && Number.isFinite(sol.last_updated_at) && sol.last_updated_at > 0
 
           const snapshot: FxSnapshot = {
             ratesPerUsd: {
@@ -350,9 +461,10 @@ async function fetchFxSnapshot(): Promise<FxSnapshot> {
               SGD: solSgd,
             },
             solVolume24hUsd: toDecimalString(sol?.usd_24h_vol),
-            timestamp: lastUpdated,
+            timestamp: hasUpstreamTs ? new Date((sol.last_updated_at as number) * 1000).toISOString() : null,
+            timestampSource: hasUpstreamTs ? 'coingecko_upstream' : 'unavailable',
             source: cg.source,
-            isLive: true,
+            isLive: hasUpstreamTs,
           }
           fxCache = { value: snapshot, expiresAt: Date.now() + FX_CACHE_TTL_MS }
           return snapshot
@@ -374,7 +486,8 @@ async function fetchFxSnapshot(): Promise<FxSnapshot> {
         SGD: multiplyDecimalStrings(fallbackSolUsd, FALLBACK_FX_RATES.SGD),
       },
       solVolume24hUsd: FALLBACK_TOKENS.SOL.topPool.volume24hUsd,
-      timestamp: new Date().toISOString(),
+      timestamp: null,
+      timestampSource: 'fallback_snapshot',
       source: 'fallback_snapshot',
       isLive: false,
     }
@@ -543,7 +656,8 @@ function buildFallbackQuote(mint: string, fiat: SupportedFiat, reason: string): 
     topPool: fb.topPool,
     totalReserveUsd: fb.topPool.reserveUsd,
     volume24hUsd: fb.topPool.volume24hUsd,
-    priceSourceTimestamp: new Date().toISOString(),
+    priceSourceTimestamp: null,
+    priceTimestampSource: 'fallback_snapshot',
     dataSource: 'fallback_snapshot',
     isLive: false,
     staleWarning: reason,
@@ -554,7 +668,10 @@ function buildFallbackQuote(mint: string, fiat: SupportedFiat, reason: string): 
   }
 }
 
-export async function getMarketQuote(mint: string, fiat: SupportedFiat): Promise<{ status: number; body: ProxyQuoteV1 | { error: string; code: string } }> {
+export async function getMarketQuote(
+  mint: string,
+  fiat: SupportedFiat,
+): Promise<{ status: number; body: ProxyQuoteV1 | { error: string; code: string } }> {
   const cacheKey = `${mint}:${fiat}`
   const now = Date.now()
   const cached = quoteCache.get(cacheKey)
@@ -565,10 +682,19 @@ export async function getMarketQuote(mint: string, fiat: SupportedFiat): Promise
   let promise = inflightQuotes.get(cacheKey)
   if (!promise) {
     promise = (async (): Promise<ProxyQuoteV1> => {
-      const fx = await fetchFxSnapshot()
+      // Parallelize FX + onchain pool fetch so cold-cache fits comfortably under mobile 5s timeout (ts #13).
+      const onchainTargetMint = mint === 'SOL' ? 'So11111111111111111111111111111111111111112' : mint
+      const [fx, token] = await Promise.all([fetchFxSnapshot(), fetchOnchainToken(onchainTargetMint)])
 
       if (mint === 'SOL') {
-        const wsolPool = await fetchOnchainToken('So11111111111111111111111111111111111111112')
+        const poolMissingWarning =
+          token.upstreamFailed || !token.topPool ? 'Top wrapped-SOL DEX pool reserve could not be fetched live.' : null
+        const staleWarning = !fx.isLive
+          ? fx.timestampSource === 'unavailable'
+            ? 'CoinGecko response omitted last_updated_at timestamp; live Rate-Lock signing is disabled.'
+            : 'CoinGecko public endpoint rate-limited; showing labeled reference snapshot (live Rate-Lock disabled).'
+          : poolMissingWarning
+
         const result: ProxyQuoteV1 = {
           schemaVersion: '1.0',
           network: 'mainnet-beta',
@@ -581,25 +707,26 @@ export async function getMarketQuote(mint: string, fiat: SupportedFiat): Promise
           priceUsd: fx.solUsd,
           priceFiat: fx.solByFiat[fiat],
           fxRatePerUsd: fx.ratesPerUsd[fiat],
-          topPool: wsolPool.topPool ?? FALLBACK_TOKENS.SOL.topPool,
-          totalReserveUsd: wsolPool.totalReserveUsd ?? FALLBACK_TOKENS.SOL.topPool.reserveUsd,
-          volume24hUsd: fx.solVolume24hUsd ?? wsolPool.volume24hUsd,
+          // Never fabricate fallback pool reserve when live pool lookup failed (ts #7).
+          topPool: token.topPool,
+          totalReserveUsd: token.totalReserveUsd,
+          volume24hUsd: fx.solVolume24hUsd ?? token.volume24hUsd,
           priceSourceTimestamp: fx.timestamp,
+          priceTimestampSource: fx.timestampSource,
           dataSource: fx.source,
           isLive: fx.isLive,
-          staleWarning: fx.isLive
-            ? null
-            : 'CoinGecko public endpoint rate-limited; showing labeled reference snapshot (live rate-lock signing disabled).',
+          staleWarning,
           attribution: {
             text: 'Data provided by CoinGecko',
             url: 'https://www.coingecko.com/en/api',
           },
         }
-        quoteCache.set(cacheKey, { value: result, expiresAt: Date.now() + QUOTE_CACHE_TTL_MS })
+        if (result.isLive) {
+          setBoundedCache(cacheKey, result)
+        }
         return result
       }
 
-      const token = await fetchOnchainToken(mint)
       if (!token.found && !token.upstreamFailed) {
         const notFoundResult: ProxyQuoteV1 = {
           schemaVersion: '1.0',
@@ -616,21 +743,27 @@ export async function getMarketQuote(mint: string, fiat: SupportedFiat): Promise
           topPool: null,
           totalReserveUsd: null,
           volume24hUsd: null,
-          priceSourceTimestamp: new Date().toISOString(),
+          priceSourceTimestamp: fx.timestamp,
+          priceTimestampSource: fx.timestampSource,
           dataSource: token.source,
-          isLive: true,
+          isLive: fx.isLive,
           staleWarning: null,
           attribution: {
             text: 'Data provided by CoinGecko',
             url: 'https://www.coingecko.com/en/api',
           },
         }
-        quoteCache.set(cacheKey, { value: notFoundResult, expiresAt: Date.now() + QUOTE_CACHE_TTL_MS })
+        setBoundedCache(cacheKey, notFoundResult)
         return notFoundResult
       }
 
       if (token.found && token.priceUsd) {
         const fxRate = fx.ratesPerUsd[fiat]
+        const fxLiveOrUsd = fiat === 'USD' ? true : fx.isLive
+        // GeckoTerminal token endpoint does not carry an upstream per-token last_updated_at;
+        // anchor timestamp to CoinGecko FX timestamp when available (or explicit spot fetch metadata).
+        const ts = fx.timestamp
+        const tsSource: ProxyQuoteV1['priceTimestampSource'] = ts ? 'coingecko_upstream' : 'unavailable'
         const result: ProxyQuoteV1 = {
           schemaVersion: '1.0',
           network: 'mainnet-beta',
@@ -646,18 +779,22 @@ export async function getMarketQuote(mint: string, fiat: SupportedFiat): Promise
           topPool: token.topPool,
           totalReserveUsd: token.totalReserveUsd,
           volume24hUsd: token.volume24hUsd,
-          priceSourceTimestamp: new Date().toISOString(),
+          priceSourceTimestamp: ts,
+          priceTimestampSource: tsSource,
           dataSource: token.source,
-          isLive: fx.isLive,
-          staleWarning: fx.isLive
-            ? null
-            : 'FX reference used fallback rate while CoinGecko simple/price was rate-limited.',
+          isLive: fxLiveOrUsd && ts !== null,
+          staleWarning:
+            !fxLiveOrUsd || ts === null
+              ? 'CoinGecko FX/timestamp unavailable; live Rate-Lock signing disabled until fresh upstream timestamp arrives.'
+              : null,
           attribution: {
             text: 'Data provided by CoinGecko',
             url: 'https://www.coingecko.com/en/api',
           },
         }
-        quoteCache.set(cacheKey, { value: result, expiresAt: Date.now() + QUOTE_CACHE_TTL_MS })
+        if (result.isLive) {
+          setBoundedCache(cacheKey, result)
+        }
         return result
       }
 

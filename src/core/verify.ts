@@ -22,10 +22,7 @@ function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
  * - If length === 64, accepts it (and callers immediately self-verify against signer pubkey).
  * - Any other length or mismatched prefix throws a clear error.
  */
-export function extractMwaSignature(
-  signedPayload: Uint8Array,
-  canonicalMessageBytes: Uint8Array,
-): Uint8Array {
+export function extractMwaSignature(signedPayload: Uint8Array, canonicalMessageBytes: Uint8Array): Uint8Array {
   if (signedPayload.length === canonicalMessageBytes.length + 64) {
     const returnedPrefix = signedPayload.subarray(0, canonicalMessageBytes.length)
     if (!bytesEqual(returnedPrefix, canonicalMessageBytes)) {
@@ -80,22 +77,14 @@ export async function verifyEd25519Signature(
   }
 
   const key = await subtle.importKey('jwk', jwk, { name: 'Ed25519' }, false, ['verify'])
-  return subtle.verify(
-    { name: 'Ed25519' },
-    key,
-    signatureBytes as BufferSource,
-    messageBytes as BufferSource,
-  )
+  return subtle.verify({ name: 'Ed25519' }, key, signatureBytes as BufferSource, messageBytes as BufferSource)
 }
 
 /**
  * 100% offline envelope verification returning 6 distinct states (Seat 5 invariant):
  * VALID | VALID_EXPIRED | INVALID_SIGNATURE | UNSUPPORTED_VERSION | UNPARSEABLE | VERIFIER_ERROR
  */
-export async function verifySignedEnvelope(
-  rawInput: string,
-  nowMs = Date.now(),
-): Promise<VerifyEnvelopeResult> {
+export async function verifySignedEnvelope(rawInput: string, nowMs = Date.now()): Promise<VerifyEnvelopeResult> {
   const start = Date.now()
   const checkedAtIso = new Date(nowMs).toISOString()
 
@@ -103,7 +92,8 @@ export async function verifySignedEnvelope(
   if (!decoded.ok) {
     return {
       status: decoded.code,
-      headline: decoded.code === 'UNSUPPORTED_VERSION' ? 'Unsupported Envelope Version' : 'Unparseable LinkLock Payload',
+      headline:
+        decoded.code === 'UNSUPPORTED_VERSION' ? 'Unsupported Envelope Version' : 'Unparseable LinkLock Payload',
       detail: decoded.message,
       payload: null,
       signatureBase64Url: null,
@@ -117,11 +107,7 @@ export async function verifySignedEnvelope(
 
   let validSig: boolean
   try {
-    validSig = await verifyEd25519Signature(
-      decoded.payload.signer,
-      decoded.rawPayloadBytes,
-      decoded.signatureBytes,
-    )
+    validSig = await verifyEd25519Signature(decoded.payload.signer, decoded.rawPayloadBytes, decoded.signatureBytes)
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Unknown crypto verification error'
     return {
@@ -180,8 +166,8 @@ export async function verifySignedEnvelope(
         : 'Valid Offline Rate-Lock Signature',
     detail:
       decoded.payload.kind === 'pre_sign_check'
-        ? 'Ed25519 signature verified 100% offline. This proves the pre-sign price & mint check only — it is NOT a proof of on-chain payment.'
-        : 'Ed25519 signature verified 100% offline. Quote was signed by the payee wallet and has not been altered.',
+        ? 'Ed25519 signature verified 100% offline against the embedded signer key. Proves this pre-sign snapshot only — NOT proof of on-chain payment.'
+        : 'Ed25519 signature verified 100% offline against the embedded signer/recipient public key (untampered). Confirm the full recipient public key below matches your counterparty.',
     payload: decoded.payload,
     signatureBase64Url: decoded.signatureBase64Url,
     canonicalMessage: decoded.canonicalMessage,

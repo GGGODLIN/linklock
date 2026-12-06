@@ -1,19 +1,18 @@
 import type { VercelRequest, VercelResponse } from '@vercel/node'
-import {
-  checkRateLimit,
-  getMarketQuote,
-  isValidFiatParam,
-  isValidMintParam,
-} from '../../lib/coingecko.js'
+import { checkRateLimit, getMarketQuote, parseQuoteQueryParams } from '../../lib/coingecko.js'
 
-const ALLOWED_PARAMS = new Set(['mint', 'fiat'])
-
-function getSingleQueryParam(value: string | string[] | undefined): string | null {
-  if (typeof value === 'string') return value.trim()
-  if (Array.isArray(value) && value.length === 1 && typeof value[0] === 'string') {
-    return value[0].trim()
+function queryToEntries(query: VercelRequest['query']): Array<[string, string]> {
+  const entries: Array<[string, string]> = []
+  for (const [key, val] of Object.entries(query ?? {})) {
+    if (Array.isArray(val)) {
+      for (const item of val) {
+        entries.push([key, String(item)])
+      }
+    } else if (val !== undefined) {
+      entries.push([key, String(val)])
+    }
   }
-  return null
+  return entries
 }
 
 export default async function handler(req: VercelRequest, res: VercelResponse) {
@@ -26,43 +25,15 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     return
   }
 
-  // Seat 7 privacy boundary: strictly reject any unexpected query params (no recipient, amount, memo, wallet).
-  for (const key of Object.keys(req.query ?? {})) {
-    if (!ALLOWED_PARAMS.has(key)) {
-      res.status(400).json({
-        error: `Unexpected query parameter "${key}". Only "mint" and "fiat" are accepted.`,
-        code: 'DISALLOWED_QUERY_PARAM',
-      })
-      return
-    }
-  }
-
-  const mintRaw = getSingleQueryParam(req.query.mint) ?? 'SOL'
-  const fiatRaw = (getSingleQueryParam(req.query.fiat) ?? 'USD').toUpperCase()
-
-  if (!isValidMintParam(mintRaw)) {
-    res.status(400).json({
-      error: 'Invalid "mint" parameter. Expected "SOL" or a valid Solana Base58 mint address.',
-      code: 'INVALID_MINT',
-    })
-    return
-  }
-
-  if (!isValidFiatParam(fiatRaw)) {
-    res.status(400).json({
-      error: 'Invalid "fiat" parameter. Supported values: USD, TWD, EUR, JPY, SGD.',
-      code: 'INVALID_FIAT',
-    })
+  const parsed = parseQuoteQueryParams(queryToEntries(req.query))
+  if (!parsed.ok) {
+    res.status(parsed.status).json({ error: parsed.error, code: parsed.code })
     return
   }
 
   const forwarded = req.headers['x-forwarded-for']
   const clientKey =
-    typeof forwarded === 'string'
-      ? forwarded.split(',')[0].trim()
-      : Array.isArray(forwarded)
-        ? forwarded[0]
-        : 'unknown'
+    typeof forwarded === 'string' ? forwarded.split(',')[0].trim() : Array.isArray(forwarded) ? forwarded[0] : 'unknown'
 
   if (!checkRateLimit(clientKey)) {
     res.status(429).json({
@@ -72,6 +43,6 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     return
   }
 
-  const result = await getMarketQuote(mintRaw, fiatRaw)
+  const result = await getMarketQuote(parsed.mint, parsed.fiat)
   res.status(result.status).json(result.body)
 }

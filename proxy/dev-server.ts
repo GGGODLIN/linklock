@@ -4,13 +4,11 @@ import {
   checkRateLimit,
   getMarketQuote,
   getUpstreamMode,
-  isValidFiatParam,
-  isValidMintParam,
+  parseQuoteQueryParams,
   SUPPORTED_FIATS,
 } from './lib/coingecko.ts'
 
 const PORT = Number(process.env.PORT ?? 8787)
-const ALLOWED_PARAMS = new Set(['mint', 'fiat'])
 
 function sendJson(res: http.ServerResponse, status: number, payload: unknown) {
   res.writeHead(status, {
@@ -31,6 +29,10 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
       'Access-Control-Allow-Headers': 'Content-Type',
     })
     res.end()
+    return
+  }
+  if (req.method !== 'GET') {
+    sendJson(res, 405, { error: 'Method not allowed', code: 'METHOD_NOT_ALLOWED' })
     return
   }
 
@@ -54,23 +56,9 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
   }
 
   if (parsed.pathname === '/api/v1/quote') {
-    for (const key of parsed.searchParams.keys()) {
-      if (!ALLOWED_PARAMS.has(key)) {
-        sendJson(res, 400, {
-          error: `Unexpected query parameter "${key}". Only "mint" and "fiat" are accepted.`,
-          code: 'DISALLOWED_QUERY_PARAM',
-        })
-        return
-      }
-    }
-    const mintRaw = (parsed.searchParams.get('mint') ?? 'SOL').trim()
-    const fiatRaw = (parsed.searchParams.get('fiat') ?? 'USD').trim().toUpperCase()
-    if (!isValidMintParam(mintRaw)) {
-      sendJson(res, 400, { error: 'Invalid mint parameter', code: 'INVALID_MINT' })
-      return
-    }
-    if (!isValidFiatParam(fiatRaw)) {
-      sendJson(res, 400, { error: 'Invalid fiat parameter', code: 'INVALID_FIAT' })
+    const queryResult = parseQuoteQueryParams(parsed.searchParams.entries())
+    if (!queryResult.ok) {
+      sendJson(res, queryResult.status, { error: queryResult.error, code: queryResult.code })
       return
     }
     const clientKey = req.socket.remoteAddress ?? 'local'
@@ -78,7 +66,7 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
       sendJson(res, 429, { error: 'Rate limit exceeded', code: 'RATE_LIMITED' })
       return
     }
-    const result = await getMarketQuote(mintRaw, fiatRaw)
+    const result = await getMarketQuote(queryResult.mint, queryResult.fiat)
     sendJson(res, result.status, result.body)
     return
   }

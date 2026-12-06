@@ -1,7 +1,8 @@
 import type { SupportedFiat } from './types'
 
-const SCALE_DIGITS = 12
+export const SCALE_DIGITS = 12
 const SCALE = 10n ** BigInt(SCALE_DIGITS)
+const MAX_SAFE_BPS = 1_000_000_000n // +/- 10,000,000.00%
 
 const DECIMAL_RE = /^[+-]?(?:\d+\.?\d*|\.\d+)$/
 
@@ -44,31 +45,54 @@ export function parseDecimalToScaled(raw: string): bigint | null {
   return negative ? -val : val
 }
 
-export function scaledToDecimal(val: bigint, maxDecimals = 6, rounding: 'half-up' | 'ceil' | 'floor' = 'half-up'): string {
-  const negative = val < 0n
-  const abs = negative ? -val : val
+export function isPositiveDecimal(raw: string): boolean {
+  const scaled = parseDecimalToScaled(raw)
+  return scaled !== null && scaled > 0n
+}
+
+export function isNonNegativeDecimal(raw: string): boolean {
+  const scaled = parseDecimalToScaled(raw)
+  return scaled !== null && scaled >= 0n
+}
+
+export function scaledToDecimal(
+  val: bigint,
+  maxDecimals = 6,
+  rounding: 'half-up' | 'ceil' | 'floor' = 'half-up',
+): string {
   const clampedDecimals = Math.max(0, Math.min(SCALE_DIGITS, maxDecimals))
   const dropDigits = SCALE_DIGITS - clampedDecimals
   const divisor = 10n ** BigInt(dropDigits)
 
-  let units = abs / divisor
-  const remainder = abs % divisor
-  if (remainder > 0n) {
-    if (rounding === 'ceil' && !negative) {
-      units += 1n
-    } else if (rounding === 'half-up' && remainder * 2n >= divisor) {
-      units += 1n
+  // Signed division toward zero: val = q * divisor + rem, where rem has same sign as val.
+  let q = val / divisor
+  const rem = val % divisor
+
+  if (rem !== 0n) {
+    if (rounding === 'ceil') {
+      if (val > 0n) q += 1n
+    } else if (rounding === 'floor') {
+      if (val < 0n) q -= 1n
+    } else {
+      // half-up away from zero on ties
+      const absRem = rem < 0n ? -rem : rem
+      if (absRem * 2n >= divisor) {
+        q += val >= 0n ? 1n : -1n
+      }
     }
   }
 
+  const negative = q < 0n
+  const absUnits = negative ? -q : q
+  const prefix = negative && absUnits > 0n ? '-' : ''
+
   if (clampedDecimals === 0) {
-    return `${negative && units > 0n ? '-' : ''}${units.toString()}`
+    return `${prefix}${absUnits.toString()}`
   }
 
-  const raw = units.toString().padStart(clampedDecimals + 1, '0')
+  const raw = absUnits.toString().padStart(clampedDecimals + 1, '0')
   const whole = raw.slice(0, raw.length - clampedDecimals)
   const frac = raw.slice(raw.length - clampedDecimals).replace(/0+$/, '')
-  const prefix = negative && units > 0n ? '-' : ''
   return frac ? `${prefix}${whole}.${frac}` : `${prefix}${whole}`
 }
 
@@ -84,23 +108,54 @@ export function divideDecimals(
   numerator: string,
   denominator: string,
   maxDecimals = 6,
-  rounding: 'half-up' | 'ceil' = 'half-up',
+  rounding: 'half-up' | 'ceil' | 'floor' = 'half-up',
 ): string | null {
   const sn = parseDecimalToScaled(numerator)
   const sd = parseDecimalToScaled(denominator)
   if (sn === null || sd === null || sd === 0n) return null
-  const numScaled = sn * SCALE
-  let q = numScaled / sd
-  const rem = numScaled % sd
-  if (rounding === 'ceil' && rem > 0n && sn > 0n && sd > 0n) {
-    q += 1n
+
+  const clampedDecimals = Math.max(0, Math.min(SCALE_DIGITS, maxDecimals))
+  // Compute directly in target decimal units so there is no double-rounding at maxDecimals === 12.
+  const unitFactor = 10n ** BigInt(clampedDecimals)
+  let num = sn * unitFactor
+  let den = sd
+  if (den < 0n) {
+    num = -num
+    den = -den
   }
-  return scaledToDecimal(q, maxDecimals, rounding)
+
+  let q = num / den
+  const rem = num % den
+
+  if (rem !== 0n) {
+    if (rounding === 'ceil') {
+      if (num > 0n) q += 1n
+    } else if (rounding === 'floor') {
+      if (num < 0n) q -= 1n
+    } else {
+      const absRem = rem < 0n ? -rem : rem
+      if (absRem * 2n >= den) {
+        q += num >= 0n ? 1n : -1n
+      }
+    }
+  }
+
+  const negative = q < 0n
+  const absUnits = negative ? -q : q
+  const prefix = negative && absUnits > 0n ? '-' : ''
+
+  if (clampedDecimals === 0) {
+    return `${prefix}${absUnits.toString()}`
+  }
+  const raw = absUnits.toString().padStart(clampedDecimals + 1, '0')
+  const whole = raw.slice(0, raw.length - clampedDecimals)
+  const frac = raw.slice(raw.length - clampedDecimals).replace(/0+$/, '')
+  return frac ? `${prefix}${whole}.${frac}` : `${prefix}${whole}`
 }
 
 /**
  * Computes signed drift in basis points (100 bps = 1.00%).
- * Positive means the payment link asks for MORE than the agreed fiat budget.
+ * Returns null if agreed <= 0 or if result overflows safe representable bounds (prevents Infinity/NaN).
  */
 export function computeFiatDriftBps(actualFiat: string, agreedFiat: string): number | null {
   const actual = parseDecimalToScaled(actualFiat)
@@ -108,17 +163,20 @@ export function computeFiatDriftBps(actualFiat: string, agreedFiat: string): num
   if (actual === null || agreed === null || agreed <= 0n) return null
   const diff = actual - agreed
   const bps = (diff * 10_000n) / agreed
+  if (bps > MAX_SAFE_BPS || bps < -MAX_SAFE_BPS) return null
   return Number(bps)
 }
 
 /**
  * Computes payment size relative to top Solana DEX pool reserve in basis points (100 bps = 1.00%).
+ * Returns null if out of safe bounds.
  */
 export function computePoolImpactBps(paymentUsd: string, reserveUsd: string): number | null {
   const pay = parseDecimalToScaled(paymentUsd)
   const res = parseDecimalToScaled(reserveUsd)
   if (pay === null || res === null || res <= 0n || pay < 0n) return null
   const bps = (pay * 10_000n) / res
+  if (bps > MAX_SAFE_BPS) return null
   return Number(bps)
 }
 
@@ -154,7 +212,9 @@ export function formatFiatDisplay(amountStr: string, fiat: SupportedFiat): strin
   const whole = decimals === 0 ? raw : raw.slice(0, raw.length - decimals)
   const frac = decimals === 0 ? '' : raw.slice(raw.length - decimals)
   const withCommas = whole.replace(/\B(?=(\d{3})+(?!\d))/g, ',')
-  return decimals === 0 ? `${sign}${FIAT_SYMBOLS[fiat]}${withCommas}` : `${sign}${FIAT_SYMBOLS[fiat]}${withCommas}.${frac}`
+  return decimals === 0
+    ? `${sign}${FIAT_SYMBOLS[fiat]}${withCommas}`
+    : `${sign}${FIAT_SYMBOLS[fiat]}${withCommas}.${frac}`
 }
 
 export function formatCompactUsd(amountStr: string | null): string {
@@ -178,8 +238,9 @@ export function formatCompactUsd(amountStr: string | null): string {
 }
 
 export function formatBpsAsPercent(bps: number): string {
+  if (!Number.isFinite(bps)) return 'Out of range'
   const sign = bps > 0 ? '+' : bps < 0 ? '-' : ''
-  const abs = Math.abs(bps)
+  const abs = Math.abs(Math.trunc(bps))
   const whole = Math.floor(abs / 100)
   const frac = String(abs % 100).padStart(2, '0')
   return `${sign}${whole}.${frac}%`

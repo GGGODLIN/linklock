@@ -1,7 +1,18 @@
+import { isNonNegativeDecimal } from '@/core'
 import type { DiagnosticRecord, ProxyQuoteV1, SupportedFiat } from '@/core'
 
 const DEFAULT_PROXY_URL = 'http://127.0.0.1:8787'
 const REQUEST_TIMEOUT_MS = 5000
+
+const VALID_DATA_SOURCES = new Set([
+  'coingecko_pro',
+  'coingecko_demo',
+  'coingecko_public',
+  'geckoterminal_coingecko',
+  'fallback_snapshot',
+])
+
+const VALID_TS_SOURCES = new Set(['coingecko_upstream', 'geckoterminal_spot_fetch', 'fallback_snapshot', 'unavailable'])
 
 export function getProxyBaseUrl(): string {
   const configured = process.env.EXPO_PUBLIC_LINKLOCK_PROXY_URL?.trim()
@@ -15,6 +26,62 @@ function createOpId(prefix: string): string {
 export function logLinkLockDiagnostic(diag: DiagnosticRecord): void {
   // Structured logcat output with zero secrets or PII (Seat 5 guardrail).
   console.log(JSON.stringify({ tag: 'LinkLock', ...diag }))
+}
+
+/**
+ * Validates HTTP 200 proxy JSON against expected mint/fiat and v1 schema before trusting it (ts #8).
+ */
+export function validateProxyQuoteResponse(
+  raw: unknown,
+  expectedMint: string,
+  expectedFiat: SupportedFiat,
+): { ok: true; quote: ProxyQuoteV1 } | { ok: false; error: string } {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { ok: false, error: 'Proxy returned non-object JSON payload.' }
+  }
+  const rec = raw as Record<string, unknown>
+
+  if (rec.schemaVersion !== '1.0') {
+    return { ok: false, error: `Unsupported proxy schema version "${String(rec.schemaVersion)}".` }
+  }
+  if (rec.network !== 'mainnet-beta') {
+    return { ok: false, error: `Unexpected quote network "${String(rec.network)}".` }
+  }
+  if (rec.mint !== expectedMint) {
+    return { ok: false, error: `Proxy response mint mismatch (expected ${expectedMint}, got ${String(rec.mint)}).` }
+  }
+  if (rec.fiat !== expectedFiat) {
+    return { ok: false, error: `Proxy response fiat mismatch (expected ${expectedFiat}, got ${String(rec.fiat)}).` }
+  }
+  if (typeof rec.tokenFound !== 'boolean' || typeof rec.isLive !== 'boolean') {
+    return { ok: false, error: 'Proxy response missing required boolean tokenFound/isLive fields.' }
+  }
+  if (typeof rec.dataSource !== 'string' || !VALID_DATA_SOURCES.has(rec.dataSource)) {
+    return { ok: false, error: `Unrecognized proxy dataSource "${String(rec.dataSource)}".` }
+  }
+  if (typeof rec.priceTimestampSource !== 'string' || !VALID_TS_SOURCES.has(rec.priceTimestampSource)) {
+    return { ok: false, error: `Unrecognized priceTimestampSource "${String(rec.priceTimestampSource)}".` }
+  }
+  if (typeof rec.fxRatePerUsd !== 'string' || !isNonNegativeDecimal(rec.fxRatePerUsd)) {
+    return { ok: false, error: 'Proxy response has invalid fxRatePerUsd.' }
+  }
+  if (rec.priceUsd !== null && (typeof rec.priceUsd !== 'string' || !isNonNegativeDecimal(rec.priceUsd))) {
+    return { ok: false, error: 'Proxy response has invalid priceUsd.' }
+  }
+  if (rec.priceFiat !== null && (typeof rec.priceFiat !== 'string' || !isNonNegativeDecimal(rec.priceFiat))) {
+    return { ok: false, error: 'Proxy response has invalid priceFiat.' }
+  }
+  if (
+    rec.priceSourceTimestamp !== null &&
+    (typeof rec.priceSourceTimestamp !== 'string' || !Number.isFinite(Date.parse(rec.priceSourceTimestamp)))
+  ) {
+    return { ok: false, error: 'Proxy response has invalid priceSourceTimestamp.' }
+  }
+  if (rec.isLive && rec.dataSource === 'fallback_snapshot') {
+    return { ok: false, error: 'Invalid proxy quote: fallback_snapshot cannot claim isLive=true.' }
+  }
+
+  return { ok: true, quote: rec as unknown as ProxyQuoteV1 }
 }
 
 export interface QuoteFetchResult {
@@ -64,13 +131,29 @@ export async function fetchMarketQuote(mint: string, fiat: SupportedFiat): Promi
       return { quote: null, error: errMsg, diagnostic }
     }
 
-    const body = (await res.json()) as ProxyQuoteV1
+    const rawBody: unknown = await res.json()
+    const validated = validateProxyQuoteResponse(rawBody, mint, fiat)
+    if (!validated.ok) {
+      const diagnostic: DiagnosticRecord = {
+        opId,
+        stage: 'proxy_quote_validate',
+        source: baseUrl,
+        ok: false,
+        errorCode: 'INVALID_PROXY_PAYLOAD',
+        elapsedMs,
+        timestamp: new Date().toISOString(),
+      }
+      logLinkLockDiagnostic(diagnostic)
+      return { quote: null, error: validated.error, diagnostic }
+    }
+
+    const body = validated.quote
     const diagnostic: DiagnosticRecord = {
       opId,
       stage: 'proxy_quote',
       source: body.dataSource,
       ok: true,
-      errorCode: body.isLive ? null : 'FALLBACK_SNAPSHOT',
+      errorCode: body.isLive ? null : 'NON_LIVE_SNAPSHOT',
       elapsedMs,
       timestamp: new Date().toISOString(),
     }

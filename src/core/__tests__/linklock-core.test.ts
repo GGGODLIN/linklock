@@ -31,11 +31,10 @@ async function createTestEd25519Identity(): Promise<{
   publicKeyBase58: string
   sign: (messageBytes: Uint8Array) => Promise<Uint8Array>
 }> {
-  const keyPair = (await globalThis.crypto.subtle.generateKey(
-    { name: 'Ed25519' },
-    true,
-    ['sign', 'verify'],
-  )) as CryptoKeyPair
+  const keyPair = (await globalThis.crypto.subtle.generateKey({ name: 'Ed25519' }, true, [
+    'sign',
+    'verify',
+  ])) as CryptoKeyPair
   const rawPub = new Uint8Array(await globalThis.crypto.subtle.exportKey('raw', keyPair.publicKey))
   const publicKeyBase58 = encodeBase58(rawPub)
   return {
@@ -118,7 +117,9 @@ describe('Solana Pay URI parser & demo scenarios', () => {
     expect(parseSolanaPayUri('https://example.com').ok).toBe(false)
     expect(parseSolanaPayUri('solana:https://merchant.example/pay').ok).toBe(false)
     expect(parseSolanaPayUri('solana:vines1vzrYbzLMRdu58ou5XTby4qAqVRLmqo36NKPTg?amount=-5').ok).toBe(false)
-    expect(parseSolanaPayUri('solana:vines1vzrYbzLMRdu58ou5XTby4qAqVRLmqo36NKPTg?amount=1&spl-token=badmint').ok).toBe(false)
+    expect(parseSolanaPayUri('solana:vines1vzrYbzLMRdu58ou5XTby4qAqVRLmqo36NKPTg?amount=1&spl-token=badmint').ok).toBe(
+      false,
+    )
   })
 })
 
@@ -145,6 +146,7 @@ describe('Canonical mint authenticity (honest 3-state verdict) & pool depth', ()
     totalReserveUsd: '50000000',
     volume24hUsd: '100000000',
     priceSourceTimestamp: '2026-12-06T04:00:00.000Z',
+    priceTimestampSource: 'coingecko_upstream',
     dataSource: 'coingecko_public',
     isLive: true,
     staleWarning: null,
@@ -175,7 +177,14 @@ describe('Canonical mint authenticity (honest 3-state verdict) & pool depth', ()
     if (!parsedSpoof.ok) return
     const result = evaluateMintAuthenticity(
       parsedSpoof.value,
-      sampleQuote({ mint: parsedSpoof.value.splToken!, tokenFound: false, symbol: null, priceUsd: null, topPool: null, totalReserveUsd: null }),
+      sampleQuote({
+        mint: parsedSpoof.value.splToken!,
+        tokenFound: false,
+        symbol: null,
+        priceUsd: null,
+        topPool: null,
+        totalReserveUsd: null,
+      }),
     )
     expect(result.verdict).toBe('SPOOF_MISMATCH')
     expect(result.claimedSymbol).toBe('USDC')
@@ -189,10 +198,23 @@ describe('Canonical mint authenticity (honest 3-state verdict) & pool depth', ()
     if (!parsed.ok) return
     const result = evaluateMintAuthenticity(
       parsed.value,
-      sampleQuote({ mint: parsed.value.splToken!, symbol: 'FOO', topPool: { address: 'p', name: 'FOO/SOL', dex: 'raydium', reserveUsd: '12000', volume24hUsd: '5000' }, totalReserveUsd: '12000', priceUsd: '2' }),
+      sampleQuote({
+        mint: parsed.value.splToken!,
+        symbol: 'FOO',
+        topPool: { address: 'p', name: 'FOO/SOL', dex: 'raydium', reserveUsd: '12000', volume24hUsd: '5000' },
+        totalReserveUsd: '12000',
+        priceUsd: '2',
+      }),
     )
     expect(result.verdict).toBe('UNVERIFIED_LONG_TAIL')
-    const pool = assessPoolDepth('100', sampleQuote({ priceUsd: '2', topPool: { address: 'p', name: 'FOO/SOL', dex: 'raydium', reserveUsd: '12000', volume24hUsd: '5000' }, totalReserveUsd: '12000' }))
+    const pool = assessPoolDepth(
+      '100',
+      sampleQuote({
+        priceUsd: '2',
+        topPool: { address: 'p', name: 'FOO/SOL', dex: 'raydium', reserveUsd: '12000', volume24hUsd: '5000' },
+        totalReserveUsd: '12000',
+      }),
+    )
     expect(pool.tier).toBe('THIN')
     expect(pool.impactBps).toBe(166)
   })
@@ -264,8 +286,12 @@ describe('MWA signature extraction & OKP/Ed25519 offline verification', () => {
     const tamperRes = await verifySignedEnvelope(tampered!, nowMs + 60_000)
     expect(tamperRes.status).toBe('INVALID_SIGNATURE')
 
-    // 4. Wrong signer key rejected
-    const wrongSignerPayload: RateLockQuotePayloadV1 = { ...rateLockPayload, signer: otherId.publicKeyBase58 }
+    // 4. Wrong signer key rejected (both signer & recipient changed to otherId so PAYEE_SELF_ATTESTED rule passes decode, then Ed25519 fails!)
+    const wrongSignerPayload: RateLockQuotePayloadV1 = {
+      ...rateLockPayload,
+      signer: otherId.publicKeyBase58,
+      recipient: otherId.publicKeyBase58,
+    }
     const wrongSignerUri = encodeSignedEnvelopeUri(serializeCanonicalPayload(wrongSignerPayload), sig)
     const wrongSignerRes = await verifySignedEnvelope(wrongSignerUri, nowMs + 60_000)
     expect(wrongSignerRes.status).toBe('INVALID_SIGNATURE')

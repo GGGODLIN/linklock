@@ -58,7 +58,11 @@ function AppTabs() {
         name="index"
         options={{
           tabBarIcon: ({ color, focused, size }) => (
-            <Ionicons color={color as string} name={focused ? 'shield-checkmark' : 'shield-checkmark-outline'} size={size} />
+            <Ionicons
+              color={color as string}
+              name={focused ? 'shield-checkmark' : 'shield-checkmark-outline'}
+              size={size}
+            />
           ),
           title: 'Guard',
         }}
@@ -76,7 +80,11 @@ function AppTabs() {
         name="verify"
         options={{
           tabBarIcon: ({ color, focused, size }) => (
-            <Ionicons color={color as string} name={focused ? 'checkmark-done-circle' : 'checkmark-done-circle-outline'} size={size} />
+            <Ionicons
+              color={color as string}
+              name={focused ? 'checkmark-done-circle' : 'checkmark-done-circle-outline'}
+              size={size}
+            />
           ),
           title: 'Verify',
         }}

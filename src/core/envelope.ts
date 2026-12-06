@@ -1,4 +1,5 @@
 import { base64UrlToBytes, bytesToBase64Url, bytesToUtf8, utf8ToBytes } from './base58'
+import { isNonNegativeDecimal, isPositiveDecimal } from './money'
 import { isValidSolanaAddress } from './solanaPay'
 import type {
   CanonicalVerdictCode,
@@ -95,7 +96,7 @@ function isSupportedFiat(val: unknown): val is SupportedFiat {
 }
 
 function isNetwork(val: unknown): val is SolanaNetwork {
-  return val === 'mainnet-beta' || val === 'devnet'
+  return val === 'mainnet-beta' || val === 'devnet' || val === 'testnet'
 }
 
 function isVerdict(val: unknown): val is CanonicalVerdictCode {
@@ -118,7 +119,11 @@ function isNonEmptyString(val: unknown): val is string {
   return typeof val === 'string' && val.trim().length > 0
 }
 
-function validatePayloadV1(obj: unknown): { ok: true; payload: LinkLockPayloadV1 } | { ok: false; code: 'UNPARSEABLE' | 'UNSUPPORTED_VERSION'; message: string } {
+function validatePayloadV1(
+  obj: unknown,
+):
+  | { ok: true; payload: LinkLockPayloadV1 }
+  | { ok: false; code: 'UNPARSEABLE' | 'UNSUPPORTED_VERSION'; message: string } {
   if (!obj || typeof obj !== 'object' || Array.isArray(obj)) {
     return { ok: false, code: 'UNPARSEABLE', message: 'Envelope payload is not a JSON object.' }
   }
@@ -143,26 +148,42 @@ function validatePayloadV1(obj: unknown): { ok: true; payload: LinkLockPayloadV1
     !isNonEmptyString(rec.recipient) ||
     !isValidSolanaAddress(rec.recipient) ||
     !isNonEmptyString(rec.mint) ||
+    !(rec.mint === 'SOL' || isValidSolanaAddress(rec.mint)) ||
     !isNonEmptyString(rec.symbol) ||
     !isNonEmptyString(rec.tokenAmount) ||
+    !isPositiveDecimal(rec.tokenAmount) ||
     !isSupportedFiat(rec.fiatCurrency) ||
     !isNonEmptyString(rec.unitPriceFiat) ||
+    !isNonNegativeDecimal(rec.unitPriceFiat) ||
     !isIsoDate(rec.priceSourceTimestamp) ||
     !isIsoDate(rec.signedAt) ||
-    !isIsoDate(rec.expiresAt)
+    !isIsoDate(rec.expiresAt) ||
+    Date.parse(rec.expiresAt) <= Date.parse(rec.signedAt)
   ) {
-    return { ok: false, code: 'UNPARSEABLE', message: 'Signed payload is missing required LinkLock fields or has invalid addresses/timestamps.' }
+    return {
+      ok: false,
+      code: 'UNPARSEABLE',
+      message:
+        'Signed payload is missing required LinkLock fields, has non-positive amounts, or has invalid addresses/timestamps.',
+    }
   }
 
   if (rec.kind === 'pre_sign_check') {
     if (
       rec.paymentStatus !== 'UNVERIFIED_PRE_SIGN_ONLY' ||
       !isNonEmptyString(rec.fiatValue) ||
-      !(rec.agreedFiatBudget === null || isNonEmptyString(rec.agreedFiatBudget)) ||
+      !isNonNegativeDecimal(rec.fiatValue) ||
+      !(
+        rec.agreedFiatBudget === null ||
+        (isNonEmptyString(rec.agreedFiatBudget) && isPositiveDecimal(rec.agreedFiatBudget))
+      ) ||
       !(rec.fiatDriftBps === null || (typeof rec.fiatDriftBps === 'number' && Number.isFinite(rec.fiatDriftBps))) ||
       !isVerdict(rec.mintVerdict) ||
       !isPoolTier(rec.poolDepthTier) ||
-      !(rec.topPoolReserveUsd === null || isNonEmptyString(rec.topPoolReserveUsd))
+      !(
+        rec.topPoolReserveUsd === null ||
+        (isNonEmptyString(rec.topPoolReserveUsd) && isNonNegativeDecimal(rec.topPoolReserveUsd))
+      )
     ) {
       return { ok: false, code: 'UNPARSEABLE', message: 'Invalid pre_sign_check receipt structure.' }
     }
@@ -172,11 +193,19 @@ function validatePayloadV1(obj: unknown): { ok: true; payload: LinkLockPayloadV1
   if (rec.kind === 'rate_lock') {
     if (
       rec.signerRole !== 'PAYEE_SELF_ATTESTED' ||
+      rec.signer !== rec.recipient ||
       !isNonEmptyString(rec.fiatAmount) ||
+      !isPositiveDecimal(rec.fiatAmount) ||
+      !isPositiveDecimal(rec.unitPriceFiat) ||
       !isRefundRule(rec.refundRule) ||
       !(rec.note === null || typeof rec.note === 'string')
     ) {
-      return { ok: false, code: 'UNPARSEABLE', message: 'Invalid rate_lock quote structure.' }
+      return {
+        ok: false,
+        code: 'UNPARSEABLE',
+        message:
+          'Invalid rate_lock quote structure (PAYEE_SELF_ATTESTED requires signer === recipient and strictly positive amounts).',
+      }
     }
     return { ok: true, payload: rec as unknown as RateLockQuotePayloadV1 }
   }
@@ -197,7 +226,11 @@ export function extractLinkLockTokenFromText(rawText: string): string {
 export function decodeSignedEnvelopeUri(rawInput: string): DecodedEnvelopeResult {
   const token = extractLinkLockTokenFromText(rawInput)
   if (!token) {
-    return { ok: false, code: 'UNPARSEABLE', message: 'Paste a linklock://v1/... signed quote or receipt to verify offline.' }
+    return {
+      ok: false,
+      code: 'UNPARSEABLE',
+      message: 'Paste a linklock://v1/... signed quote or receipt to verify offline.',
+    }
   }
 
   const versionMatch = token.match(/^linklock:\/\/v(\d+)\/(.+)$/i)

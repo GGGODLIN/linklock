@@ -10,7 +10,7 @@ Desktop browser tabs cannot intercept Android system payment links or perform fa
 
 1. **OS-Level `solana:` Payment Link Guard (`Guard` Tab)**:
    - Registers native Android `ACTION_VIEW` for `solana:` Solana Pay URIs in `AndroidManifest.xml` (`singleTask` + Expo Router `+native-intent`).
-   - Intercepts payment links *before* wallet signing to verify:
+   - Intercepts payment links _before_ wallet signing to verify:
      - **3-State Canonical Mint Authenticity**: `Verified Canonical` vs. `SPOOF ALERT` (catches fake lookalike `"USDC"` / `"JUP"` mints immediately) vs. neutral `Unverified Long-Tail SPL Mint`.
      - **Real-Time Multi-Fiat Value & Optional Budget Drift**: Exact scaled `BigInt` math in USD, TWD, EUR, JPY, or SGD with basis-point drift against what you agreed to pay.
      - **Top Solana DEX Pool Depth**: Live reserve TVL & payment-to-pool impact `%` via CoinGecko/GeckoTerminal `include=top_pools`.
@@ -26,8 +26,8 @@ Desktop browser tabs cannot intercept Android system payment links or perform fa
 
 ## Screenshots (Real Signed Release APK on Android Pixel 9 Emulator + Fake Wallet)
 
-| 1. Android `ACTION_VIEW` Spoof Mint Catch | 2. Live CoinGecko Fiat Drift (+23.83%) | 3. MWA Signed Rate-Lock SVG QR | 4. Airplane Mode Offline Ed25519 Verify |
-|---|---|---|---|
+| 1. Android `ACTION_VIEW` Spoof Mint Catch       | 2. Live CoinGecko Fiat Drift (+23.83%)        | 3. MWA Signed Rate-Lock SVG QR                  | 4. Airplane Mode Offline Ed25519 Verify                         |
+| ----------------------------------------------- | --------------------------------------------- | ----------------------------------------------- | --------------------------------------------------------------- |
 | ![Spoof Guard](docs/screens/01-spoof-guard.png) | ![Fiat Drift](docs/screens/02-fiat-drift.png) | ![RateLock QR](docs/screens/03-ratelock-qr.png) | ![Airplane Verify](docs/screens/04-offline-airplane-verify.png) |
 
 ---
@@ -35,7 +35,7 @@ Desktop browser tabs cannot intercept Android system payment links or perform fa
 ## CoinGecko Data Integration (Zero API Keys in APK)
 
 - **Zero Secrets in APK or Git**: All CoinGecko and GeckoTerminal requests route through the standalone serverless proxy in [`proxy/`](proxy/). No CoinGecko API keys are ever bundled into the Android APK.
-- **Privacy-Preserving Proxy Contract**: `GET /api/v1/quote?mint=<SOL|Base58>&fiat=<USD|TWD|EUR|JPY|SGD>` strictly accepts only `mint` and `fiat` (any unexpected query parameter returns `HTTP 400`). Recipient addresses, payment amounts, memos, and wallet public keys stay strictly on-device.
+- **Privacy-Preserving Proxy & Opt-In RPC Boundary**: `GET /api/v1/quote?mint=<SOL|Base58>&fiat=<USD|TWD|EUR|JPY|SGD>` strictly accepts only `mint` and `fiat` (any unexpected or duplicate query parameter returns `HTTP 400`). Recipient addresses, payment amounts, memos, and wallet public keys are never sent to the market proxy. Optional `.skr` domain and Seeker Genesis Token lookups query public Solana Mainnet RPC only when the user explicitly taps **Resolve .skr** or **Check .skr / SGT (RPC)**.
 - **Endpoints Used**:
   - `GET /api/v3/simple/price` (live SOL & multi-fiat FX rates in USD/TWD/EUR/JPY/SGD with `include_last_updated_at=true`)
   - `GET /api/v3/onchain/networks/solana/tokens/{mint}?include=top_pools` (CoinGecko Demo/Pro when `COINGECKO_API_KEY` is configured on Vercel) with automatic keyless fallback to `https://api.geckoterminal.com/api/v2/networks/solana/tokens/{mint}?include=top_pools` (fetches token price + top Solana DEX pool TVL in 1 call).

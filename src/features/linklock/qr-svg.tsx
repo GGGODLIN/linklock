@@ -3,13 +3,7 @@ import { useMemo } from 'react'
 import { Text, View } from 'react-native'
 import Svg, { Path, Rect } from 'react-native-svg'
 
-export function QrSvg({
-  value,
-  size = 216,
-}: {
-  value: string
-  size?: number
-}) {
+export function QrSvg({ value, size = 216 }: { value: string; size?: number }) {
   const matrix = useMemo(() => {
     try {
       const qr = QRCode.create(value, { errorCorrectionLevel: 'M' })
