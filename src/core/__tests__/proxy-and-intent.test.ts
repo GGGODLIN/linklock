@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   checkRateLimit,
   getMarketQuote,
@@ -348,13 +348,19 @@ describe('Android native intent path normalization', () => {
 })
 
 describe('Proxy getMarketQuote upstream isolation & fallback regression tests (ts R4)', () => {
-  afterEach(() => {
-    vi.unstubAllGlobals()
+  beforeEach(() => {
+    vi.stubEnv('COINGECKO_API_KEY', '')
     resetProxyCachesForTesting()
   })
 
-  it('preserves live USDC/TWD price and timestamp even when SOL omits SGD and GeckoTerminal price_usd is null', async () => {
+  afterEach(() => {
+    vi.unstubAllGlobals()
+    vi.unstubAllEnvs()
     resetProxyCachesForTesting()
+  })
+
+  it('preserves live USDC/TWD price and per-token timestamp even when SOL omits SGD and GeckoTerminal price_usd is null', async () => {
+    const solTs = 1_796_520_000
     const usdcTs = 1_796_530_000
     vi.stubGlobal(
       'fetch',
@@ -363,7 +369,7 @@ describe('Proxy getMarketQuote upstream isolation & fallback regression tests (t
         if (url.includes('/simple/price')) {
           return new Response(
             JSON.stringify({
-              solana: { usd: 60, twd: 1940, eur: 55, jpy: 9000, last_updated_at: usdcTs },
+              solana: { usd: 60, twd: 1940, eur: 55, jpy: 9000, last_updated_at: solTs },
               'usd-coin': { usd: 1, twd: 31.35, last_updated_at: usdcTs },
             }),
             { status: 200 },
@@ -389,7 +395,6 @@ describe('Proxy getMarketQuote upstream isolation & fallback regression tests (t
   })
 
   it('labels on-chain USD-only long-tail mint as geckoterminal_coingecko (never coingecko_public)', async () => {
-    resetProxyCachesForTesting()
     const longTailMint = 'So11111111111111111111111111111111111111112'
     vi.stubGlobal(
       'fetch',
@@ -421,7 +426,6 @@ describe('Proxy getMarketQuote upstream isolation & fallback regression tests (t
   })
 
   it('strips pool reserves from SOL fallback_snapshot even when on-chain pool lookup succeeds', async () => {
-    resetProxyCachesForTesting()
     vi.stubGlobal(
       'fetch',
       vi.fn(async (input: string | URL) => {
@@ -451,5 +455,61 @@ describe('Proxy getMarketQuote upstream isolation & fallback regression tests (t
     expect('isLive' in res.body && res.body.isLive).toBe(false)
     expect('topPool' in res.body && res.body.topPool).toBeNull()
     expect('totalReserveUsd' in res.body && res.body.totalReserveUsd).toBeNull()
+  })
+
+  it('marks partial HTTP 200 omitting SOL as fallback_snapshot without caching the degraded FX snapshot', async () => {
+    let callCount = 0
+    const healthyTs = 1_796_540_000
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string | URL) => {
+        const url = String(input)
+        if (url.includes('/simple/price')) {
+          callCount += 1
+          if (callCount === 1) {
+            return new Response(
+              JSON.stringify({
+                'usd-coin': { usd: 1, twd: 31.35, last_updated_at: 1_796_530_000 },
+              }),
+              { status: 200 },
+            )
+          }
+          return new Response(
+            JSON.stringify({
+              solana: { usd: 62.5, twd: 1960, eur: 57, jpy: 9300, sgd: 83, last_updated_at: healthyTs },
+            }),
+            { status: 200 },
+          )
+        }
+        return new Response(
+          JSON.stringify({
+            data: { attributes: { symbol: 'WSOL', total_reserve_in_usd: '750000', price_usd: '62.5' } },
+            included: [
+              {
+                type: 'pool',
+                id: 'pool-1',
+                attributes: { address: 'pool1', name: 'SOL/USDC', reserve_in_usd: '750000' },
+              },
+            ],
+          }),
+          { status: 200 },
+        )
+      }),
+    )
+
+    const first = await getMarketQuote('SOL', 'USD')
+    expect(first.status).toBe(200)
+    expect('dataSource' in first.body && first.body.dataSource).toBe('fallback_snapshot')
+    expect('isLive' in first.body && first.body.isLive).toBe(false)
+    expect('topPool' in first.body && first.body.topPool).toBeNull()
+
+    const second = await getMarketQuote('SOL', 'USD')
+    expect(second.status).toBe(200)
+    expect('dataSource' in second.body && second.body.dataSource).toBe('coingecko_public')
+    expect('isLive' in second.body && second.body.isLive).toBe(true)
+    expect('priceFiat' in second.body && second.body.priceFiat).toBe('62.5')
+    expect('priceSourceTimestamp' in second.body && second.body.priceSourceTimestamp).toBe(
+      new Date(healthyTs * 1000).toISOString(),
+    )
   })
 })

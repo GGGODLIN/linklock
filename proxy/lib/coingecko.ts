@@ -532,7 +532,10 @@ async function fetchFxSnapshot(): Promise<FxSnapshot> {
             source: cg.source,
             isLive: hasUpstreamTs,
           }
-          fxCache = { value: snapshot, expiresAt: Date.now() + FX_CACHE_TTL_MS }
+          // Only cache FX snapshot when SOL prices & upstream timestamp are complete so partial responses recover immediately.
+          if (hasSolAllFiats && hasUpstreamTs) {
+            fxCache = { value: snapshot, expiresAt: Date.now() + FX_CACHE_TTL_MS }
+          }
           return snapshot
         }
       }
@@ -755,15 +758,17 @@ export async function getMarketQuote(
       const [fx, token] = await Promise.all([fetchFxSnapshot(), fetchOnchainToken(onchainTargetMint)])
 
       if (mint === 'SOL') {
+        const solHasRequestedFiat = Boolean(fx.tokensByMint.SOL?.byFiat[fiat])
+        const isFallback = fx.source === 'fallback_snapshot' || !solHasRequestedFiat
         const poolMissingWarning =
           token.upstreamFailed || !token.topPool ? 'Top wrapped-SOL DEX pool reserve could not be fetched live.' : null
-        const staleWarning = !fx.isLive
-          ? fx.timestampSource === 'unavailable'
-            ? 'CoinGecko response omitted last_updated_at timestamp; live Rate-Lock signing is disabled.'
-            : 'CoinGecko public endpoint rate-limited; showing labeled reference snapshot (live Rate-Lock disabled).'
-          : poolMissingWarning
+        const staleWarning =
+          isFallback || !fx.isLive
+            ? !isFallback && fx.timestampSource === 'unavailable'
+              ? 'CoinGecko response omitted last_updated_at timestamp; live Rate-Lock signing is disabled.'
+              : 'CoinGecko public endpoint rate-limited or omitted SOL price; showing labeled reference snapshot (live Rate-Lock disabled).'
+            : poolMissingWarning
 
-        const isFallback = fx.source === 'fallback_snapshot'
         const result: ProxyQuoteV1 = {
           schemaVersion: '1.0',
           network: 'mainnet-beta',
@@ -776,14 +781,14 @@ export async function getMarketQuote(
           priceUsd: fx.solUsd,
           priceFiat: fx.solByFiat[fiat],
           fxRatePerUsd: fx.ratesPerUsd[fiat],
-          // Fallback snapshots must never carry pool reserves; live SOL uses only real pool data (ts #7 + R3 #3).
+          // Fallback snapshots must never carry pool reserves; live SOL uses only real pool data (ts #7 + R5 #1).
           topPool: isFallback ? null : token.topPool,
           totalReserveUsd: isFallback ? null : token.totalReserveUsd,
           volume24hUsd: isFallback ? null : (fx.solVolume24hUsd ?? token.volume24hUsd),
-          priceSourceTimestamp: fx.timestamp,
-          priceTimestampSource: fx.timestampSource,
-          dataSource: fx.source,
-          isLive: fx.isLive,
+          priceSourceTimestamp: isFallback ? null : fx.timestamp,
+          priceTimestampSource: isFallback ? 'fallback_snapshot' : fx.timestampSource,
+          dataSource: isFallback ? 'fallback_snapshot' : fx.source,
+          isLive: !isFallback && fx.isLive,
           staleWarning,
           attribution: {
             text: 'Data provided by CoinGecko',
