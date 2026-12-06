@@ -1,6 +1,10 @@
 # LinkLock — Native Android `solana:` Payment Link Interceptor & Offline Signed Rate-Lock
 
-Built for the **CoinGecko × Superteam Long Tail Hackathon — Seeker Mobile Apps** track using the official `npx solana-mobile@latest create --template expo-kit-wallet` scaffold (`Expo 58`, `React Native 0.88`, `@solana/kit`, `@wallet-ui/react-native-kit`, `@solana-mobile/skr-domain`, `@solana-mobile/skr-genesis-token`, `react-native-mmkv`, `react-native-quick-crypto`, `heroui-native`, `uniwind`).
+Built from scratch during the **CoinGecko × Superteam Long Tail Hackathon — Seeker Mobile Apps** track (Dec 2026) using the official `npx solana-mobile@latest create --template expo-kit-wallet` scaffold (`Expo 58`, `React Native 0.88`, `@solana/kit`, `@wallet-ui/react-native-kit`, `@solana-mobile/skr-domain`, `@solana-mobile/skr-genesis-token`, `react-native-mmkv`, `react-native-quick-crypto`, `heroui-native`, `uniwind`).
+
+- **Installable Signed Release APK (universal `arm64-v8a` + `x86_64`)**: [Download `linklock-v1.0.0-universal-release.apk` (GitHub Release v1.0.0)](https://github.com/GGGODLIN/linklock/releases/tag/v1.0.0)
+- **Demo Video (1:21, Android Pixel 9 Emulator + Fake Wallet + Airplane Mode)**: [Watch on YouTube](https://youtu.be/5YJyVQcCwr0)
+- **Live Zero-PII CoinGecko Serverless Proxy**: [https://linklock-proxy.vercel.app/api/v1/health](https://linklock-proxy.vercel.app/api/v1/health)
 
 ---
 
@@ -32,7 +36,7 @@ Desktop browser tabs cannot intercept Android system payment links or perform fa
 
 ---
 
-## CoinGecko Data Integration (Zero API Keys in APK)
+## How CoinGecko API Is Used (Zero API Keys in APK)
 
 - **Zero Secrets in APK or Git**: All CoinGecko and GeckoTerminal requests route through the standalone serverless proxy in [`proxy/`](proxy/). No CoinGecko API keys are ever bundled into the Android APK.
 - **Privacy-Preserving Proxy & Opt-In RPC Boundary**: `GET /api/v1/quote?mint=<SOL|Base58>&fiat=<USD|TWD|EUR|JPY|SGD>` strictly accepts only `mint` and `fiat` (any unexpected or duplicate query parameter returns `HTTP 400`). Recipient addresses, payment amounts, memos, and wallet public keys are never sent to the market proxy. Optional `.skr` domain and Seeker Genesis Token lookups query public Solana Mainnet RPC only when the user explicitly taps **Resolve .skr** or **Check .skr / SGT (RPC)**.
@@ -44,7 +48,7 @@ Desktop browser tabs cannot intercept Android system payment links or perform fa
 
 ---
 
-## Solana Mobile Integration
+## How Solana Mobile Is Used
 
 - **Official Scaffold**: Created with `npx solana-mobile@latest create --template expo-kit-wallet`.
 - **Mobile Wallet Adapter (MWA)**: Uses `@wallet-ui/react-native-kit` (`useMobileWallet`) for `connect` and `signMessages`. Per MWA spec (`sign_messages`), `extractMwaSignature()` verifies the returned message prefix byte-for-byte against the canonical payload before extracting the trailing 64-byte Ed25519 signature.
